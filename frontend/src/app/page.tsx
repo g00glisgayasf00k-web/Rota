@@ -499,6 +499,11 @@ export default function Home() {
     startDate: "2026-04-12",
     cycleCount: 11,
   });
+  const [populateUserForm, setPopulateUserForm] = useState({
+    userId: "",
+    startDate: "2026-04-12",
+    cycleCount: 11,
+  });
 
   const [overtimeForm, setOvertimeForm] = useState({
     recipient_emails: "",
@@ -1342,6 +1347,35 @@ export default function Home() {
       setSuccess(result.message);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to populate rota");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function populateUserRota() {
+    if (!auth || !isManager) return;
+    if (!populateUserForm.userId) {
+      setError("Pick a user to populate.");
+      return;
+    }
+    setLoading(true);
+    setError("");
+    setSuccess("");
+    try {
+      const result = await apiRequest<{ message: string }>(
+        "/users/rota-populate-user",
+        {
+          method: "POST",
+          body: JSON.stringify(populateUserForm),
+        },
+        auth.token,
+      );
+      const seededWeekStart = startOfWeekSunday(new Date(`${populateUserForm.startDate}T00:00:00`));
+      setWeekStart(seededWeekStart);
+      await loadData(auth.token, auth.user.role_name, seededWeekStart, canEditShiftsInGrid);
+      setSuccess(result.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to populate user rota");
     } finally {
       setLoading(false);
     }
@@ -2718,6 +2752,57 @@ export default function Home() {
                     onClick={() => void populateFutureRota()}
                   >
                     Populate future rota
+                  </button>
+                </div>
+                <div className="rounded-md border border-slate-700 bg-slate-950/40 p-3 flex flex-wrap items-end gap-2">
+                  <label className="flex flex-col cursor-pointer min-w-[16rem]">
+                    <span className="text-xs text-slate-400 mb-1">User (single row only)</span>
+                    <select
+                      className="min-h-10 rounded-md bg-slate-800 px-2 py-1.5 text-sm"
+                      value={populateUserForm.userId}
+                      onChange={(event) => setPopulateUserForm((prev) => ({ ...prev, userId: event.target.value }))}
+                    >
+                      <option value="">Select user</option>
+                      {users
+                        .filter((u) => u.role_name === "employee")
+                        .sort((a, b) => a.full_name.localeCompare(b.full_name))
+                        .map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.full_name}
+                            {u.team_number != null ? ` (Team ${u.team_number})` : ""}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                  <label className="flex flex-col cursor-pointer">
+                    <span className="text-xs text-slate-400 mb-1">Start date</span>
+                    <PickerField
+                      className="w-full min-w-[9.5rem] rounded-md bg-slate-800 px-2 py-1.5 text-sm"
+                      type="date"
+                      value={populateUserForm.startDate}
+                      onChange={(event) => setPopulateUserForm((prev) => ({ ...prev, startDate: event.target.value }))}
+                    />
+                  </label>
+                  <label className="flex flex-col cursor-pointer">
+                    <span className="text-xs text-slate-400 mb-1">5-week cycles</span>
+                    <input
+                      className="min-h-10 rounded-md bg-slate-800 px-2 py-1.5 text-sm w-28"
+                      type="number"
+                      min={1}
+                      max={30}
+                      value={populateUserForm.cycleCount}
+                      onChange={(event) =>
+                        setPopulateUserForm((prev) => ({ ...prev, cycleCount: Number(event.target.value) || 11 }))
+                      }
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="rounded-md bg-blue-600 px-3 py-2 text-sm font-semibold hover:bg-blue-500 disabled:opacity-50"
+                    disabled={loading || !populateUserForm.userId}
+                    onClick={() => void populateUserRota()}
+                  >
+                    Populate selected user
                   </button>
                 </div>
               </div>

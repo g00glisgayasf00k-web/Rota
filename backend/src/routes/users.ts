@@ -57,6 +57,12 @@ const populateRotaSchema = z.object({
   cycleCount: z.number().int().min(1).max(30).default(11),
 });
 
+const populateUserRotaSchema = z.object({
+  userId: z.string().uuid(),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  cycleCount: z.number().int().min(1).max(30).default(11),
+});
+
 type ShiftLabel = "rest_day" | "day" | "night" | "cover";
 
 const FIVE_WEEK_PATTERN: ShiftLabel[][] = [
@@ -1035,6 +1041,101 @@ router.post("/rota-populate", requireRole(["admin", "manager"]), async (req, res
     return res.json({
       message: `Populated Team ${teamNumber} rota from ${startDate} for ${cycleCount} cycle(s) (${days} days).`,
       users: teamUsers.rowCount,
+      insertsAttempted,
+    });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+});
+
+router.post("/rota-populate-user", requireRole(["admin", "manager"]), async (req, res) => {
+  const parsed = populateUserRotaSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: "Invalid populate user rota payload", errors: parsed.error.flatten() });
+  }
+
+  const { userId, startDate, cycleCount } = parsed.data;
+  const days = cycleCount * 35;
+  const targetUser = await query<{ id: string; full_name: string; team_number: string | null }>(
+    `SELECT id, full_name, team_number
+     FROM users
+     WHERE id = $1`,
+    [userId],
+  );
+  if (!targetUser.rowCount) {
+    return res.status(404).json({ message: "User not found" });
+  }
+
+  const client = await pool.connect();
+  let insertsAttempted = 0;
+  try {
+    await client.query("BEGIN");
+    for (let dayOffset = 0; dayOffset < days; dayOffset += 1) {
+      const weekIndex = Math.floor(dayOffset / 7) % FIVE_WEEK_PATTERN.length;
+      const dayInWeek = dayOffset % 7;
+      const label = FIVE_WEEK_PATTERN[weekIndex][dayInWeek];
+      const shiftDate = addDaysIso(startDate, dayOffset);
+
+      if (label === "rest_day" || label === "day" || label === "cover") {
+        const startTime = "08:00";
+        const endTime = "20:00";
+        const notes = label === "rest_day" ? "Rest Day" : label === "day" ? "Day" : "Cover";
+        await client.query(
+          `INSERT INTO shifts (user_id, shift_date, start_time, end_time, notes, created_by)
+           SELECT $1, $2, $3, $4, $5, $6
+           WHERE NOT EXISTS (
+             SELECT 1
+             FROM shifts
+             WHERE user_id = $1
+               AND shift_date = $2::date
+               AND start_time = $3::time
+               AND end_time = $4::time
+           )`,
+          [userId, shiftDate, startTime, endTime, notes, req.user?.id ?? null],
+        );
+        insertsAttempted += 1;
+        continue;
+      }
+
+      const nextCalDay = addDaysIso(shiftDate, 1);
+      const createdBy = req.user?.id ?? null;
+      await client.query(
+        `INSERT INTO shifts (user_id, shift_date, start_time, end_time, notes, created_by)
+         SELECT $1, $2, '20:00', '24:00', 'Nights', $3
+         WHERE NOT EXISTS (
+           SELECT 1
+           FROM shifts
+           WHERE user_id = $1
+             AND shift_date = $2::date
+             AND start_time = '20:00'::time
+             AND end_time = '24:00'::time
+         )`,
+        [userId, shiftDate, createdBy],
+      );
+      insertsAttempted += 1;
+      await client.query(
+        `INSERT INTO shifts (user_id, shift_date, start_time, end_time, notes, created_by)
+         SELECT $1, $2, '00:00', '08:00', 'Nights', $3
+         WHERE NOT EXISTS (
+           SELECT 1
+           FROM shifts
+           WHERE user_id = $1
+             AND shift_date = $2::date
+             AND start_time = '00:00'::time
+             AND end_time = '08:00'::time
+             AND notes ILIKE '%Nights%'
+         )`,
+        [userId, nextCalDay, createdBy],
+      );
+      insertsAttempted += 1;
+    }
+    await client.query("COMMIT");
+    return res.json({
+      message: `Populated ${targetUser.rows[0].full_name} from ${startDate} for ${cycleCount} cycle(s) (${days} days).`,
+      userId,
       insertsAttempted,
     });
   } catch (err) {
