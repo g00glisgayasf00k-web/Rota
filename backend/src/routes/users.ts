@@ -67,8 +67,34 @@ const populateUserRotaSchema = z.object({
   cycleCount: z.number().int().min(1).max(30).default(11),
   teamNumber: z.number().int().min(1).max(5).optional(),
 });
+const deletePatternSchema = z.object({
+  teamNumber: z.number().int().min(1).max(5),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  cycleCount: z.number().int().min(1).max(30).default(11),
+  userId: z.string().uuid().optional(),
+});
+const saveTeamPatternSchema = z.object({
+  patternWeeks: z.array(z.array(patternDaySchema).length(7)).length(5),
+});
 
 type PatternShiftLabel = z.infer<typeof patternDaySchema>;
+type PatternWeeks = PatternShiftLabel[][];
+
+let ensuredTeamPatternTable = false;
+async function ensureTeamRotaPatternsTable() {
+  if (ensuredTeamPatternTable) return;
+  await query(
+    `CREATE TABLE IF NOT EXISTS team_rota_patterns (
+       team_number SMALLINT PRIMARY KEY,
+       pattern_weeks JSONB NOT NULL,
+       updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+       CONSTRAINT team_rota_patterns_team_range CHECK (team_number BETWEEN 1 AND 5)
+     )`,
+    [],
+  );
+  ensuredTeamPatternTable = true;
+}
 
 function toISO(date: Date): string {
   return date.toISOString().slice(0, 10);
@@ -79,6 +105,18 @@ function addDaysIso(isoDate: string, days: number): string {
   d.setUTCDate(d.getUTCDate() + days);
   return toISO(d);
 }
+
+function defaultPatternWeeks(): PatternWeeks {
+  return [
+    ["rest_day", "rest_day", "rest_day", "night", "night", "night", "night"],
+    ["rest_day", "rest_day", "rest_day", "day", "day", "day", "day"],
+    ["cover", "cover", "cover", "cover", "cover", "cover", "cover"],
+    ["day", "day", "day", "rest_day", "rest_day", "rest_day", "rest_day"],
+    ["night", "night", "night", "rest_day", "rest_day", "rest_day", "rest_day"],
+  ];
+}
+
+const PATTERN_SHIFT_NOTES_SQL = `(notes IN ('Rest Day', 'Day', 'Cover', 'Training', 'Nights') OR notes ILIKE '%Nights%')`;
 
 async function insertPatternLabelShift(
   client: PoolClient,
@@ -1087,6 +1125,141 @@ router.post("/rota-populate-pattern", requireRole(["admin", "manager"]), async (
   } finally {
     client.release();
   }
+});
+
+router.get("/rota-patterns/:teamNumber", requireRole(["admin", "manager"]), async (req, res) => {
+  await ensureTeamRotaPatternsTable();
+  const teamNumber = Number(req.params.teamNumber);
+  if (!Number.isInteger(teamNumber) || teamNumber < 1 || teamNumber > 5) {
+    return res.status(400).json({ message: "teamNumber must be 1..5" });
+  }
+  const row = await query<{ pattern_weeks: unknown; updated_at: string | Date; updated_by: string | null }>(
+    `SELECT pattern_weeks, updated_at, updated_by
+     FROM team_rota_patterns
+     WHERE team_number = $1`,
+    [teamNumber],
+  );
+  if (!row.rowCount) {
+    return res.json({
+      teamNumber,
+      patternWeeks: defaultPatternWeeks(),
+      isDefault: true,
+      updated_at: null,
+      updated_by: null,
+    });
+  }
+  const parsed = saveTeamPatternSchema.safeParse({ patternWeeks: row.rows[0].pattern_weeks });
+  if (!parsed.success) {
+    return res.json({
+      teamNumber,
+      patternWeeks: defaultPatternWeeks(),
+      isDefault: true,
+      updated_at: null,
+      updated_by: null,
+    });
+  }
+  return res.json({
+    teamNumber,
+    patternWeeks: parsed.data.patternWeeks,
+    isDefault: false,
+    updated_at: row.rows[0].updated_at,
+    updated_by: row.rows[0].updated_by,
+  });
+});
+
+router.put("/rota-patterns/:teamNumber", requireRole(["admin", "manager"]), async (req, res) => {
+  await ensureTeamRotaPatternsTable();
+  const teamNumber = Number(req.params.teamNumber);
+  if (!Number.isInteger(teamNumber) || teamNumber < 1 || teamNumber > 5) {
+    return res.status(400).json({ message: "teamNumber must be 1..5" });
+  }
+  const parsed = saveTeamPatternSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: "Invalid team pattern payload", errors: parsed.error.flatten() });
+  }
+  await query(
+    `INSERT INTO team_rota_patterns (team_number, pattern_weeks, updated_by, updated_at)
+     VALUES ($1, $2::jsonb, $3::uuid, NOW())
+     ON CONFLICT (team_number)
+     DO UPDATE SET pattern_weeks = EXCLUDED.pattern_weeks,
+                   updated_by = EXCLUDED.updated_by,
+                   updated_at = NOW()`,
+    [teamNumber, JSON.stringify(parsed.data.patternWeeks), req.user?.id ?? null],
+  );
+  return res.json({ message: `Saved rota pattern for Team ${teamNumber}.` });
+});
+
+router.post("/rota-delete-pattern", requireRole(["admin", "manager"]), async (req, res) => {
+  const parsed = deletePatternSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: "Invalid delete pattern payload", errors: parsed.error.flatten() });
+  }
+  const { teamNumber, startDate, cycleCount, userId } = parsed.data;
+  const endDate = addDaysIso(startDate, cycleCount * 35 - 1);
+  if (userId) {
+    const targetUser = await query<{ id: string; full_name: string; team_number: string | null }>(
+      `SELECT id, full_name, team_number
+       FROM users
+       WHERE id = $1`,
+      [userId],
+    );
+    if (!targetUser.rowCount) {
+      return res.status(404).json({ message: "User not found" });
+    }
+    const tn = targetUser.rows[0].team_number != null ? Number(targetUser.rows[0].team_number) : null;
+    if (tn !== teamNumber) {
+      return res.status(400).json({
+        message: `Selected person must be on Team ${teamNumber} (${tn == null ? "this user has no team" : `this user is on Team ${tn}`}).`,
+      });
+    }
+    const removed = await query<{ id: string }>(
+      `DELETE FROM shifts
+       WHERE user_id = $1
+         AND shift_date >= $2::date
+         AND shift_date <= $3::date
+         AND (
+           notes IN ('Rest Day', 'Day', 'Cover', 'Training', 'Nights')
+           OR notes ILIKE '%Nights%'
+         )
+       RETURNING id`,
+      [userId, startDate, endDate],
+    );
+    return res.json({
+      message: `Deleted ${removed.rowCount ?? 0} pattern shift(s) for ${targetUser.rows[0].full_name} (${startDate} to ${endDate}).`,
+      deleted: removed.rowCount ?? 0,
+      userId,
+      startDate,
+      endDate,
+    });
+  }
+  const targetUsers = await query<{ id: string }>(
+    `SELECT id
+     FROM users
+     WHERE team_number = $1`,
+    [teamNumber],
+  );
+  if (!targetUsers.rowCount) {
+    return res.status(400).json({ message: `No assigned users found in Team ${teamNumber}` });
+  }
+  const removed = await query<{ id: string }>(
+    `DELETE FROM shifts
+     WHERE user_id = ANY($1::uuid[])
+       AND shift_date >= $2::date
+       AND shift_date <= $3::date
+       AND (
+         notes IN ('Rest Day', 'Day', 'Cover', 'Training', 'Nights')
+         OR notes ILIKE '%Nights%'
+       )
+     RETURNING id`,
+    [targetUsers.rows.map((r) => r.id), startDate, endDate],
+  );
+  return res.json({
+    message: `Deleted ${removed.rowCount ?? 0} pattern shift(s) for Team ${teamNumber} (${startDate} to ${endDate}).`,
+    deleted: removed.rowCount ?? 0,
+    teamNumber,
+    startDate,
+    endDate,
+  });
 });
 
 router.post("/rota-delete-user-pattern", requireRole(["admin", "manager"]), async (req, res) => {

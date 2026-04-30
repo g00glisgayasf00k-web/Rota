@@ -43,9 +43,8 @@ function classifyShift(shift: ShiftRow | undefined): CellKind {
   if (/(\bRD\b|REST\s*DAY)/i.test(shift.notes)) return "rd";
   if (n.includes("TRAIN")) return "training";
   if (n.includes("LEAVE")) return "leave";
+  if (n.includes("HOLIDAY")) return "leave";
   if (n.includes("COVER")) return "cover";
-  /** Backend stores approved time off as 08:00–20:00; treat as time off, not a working "Day" cell. */
-  if (n.includes("HOLIDAY") && n.includes("APPROVED")) return "leave";
 
   const st = shift.start_time.slice(0, 5);
   const et = shift.end_time.slice(0, 5);
@@ -98,7 +97,7 @@ function formatApprovedHolidayAttribution(shift: ShiftRow): string | null {
 
 function formatShiftText(shift: ShiftRow | undefined): string {
   if (!shift) return "—";
-  if (/approved\s*holiday/i.test(shift.notes)) return "Holiday";
+  if (/holiday/i.test(shift.notes)) return "Holiday";
   const kind = classifyShift(shift);
   if (kind === "rd") return "Rest Day";
   if (kind === "day") return "Day";
@@ -604,7 +603,7 @@ export function TeamRotaGrid({
                                         onApproveOvertime(shift);
                                       }}
                                     >
-                                      Approve overtime
+                                      Approve for payment
                                     </button>
                                   </div>
                                 )}

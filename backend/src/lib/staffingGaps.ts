@@ -163,8 +163,8 @@ function classifyShift(shift: ShiftRowForGap | undefined): CellKind {
   if (/(\bRD\b|REST\s*DAY)/i.test(shift.notes)) return "rd";
   if (n.includes("TRAIN")) return "training";
   if (n.includes("LEAVE")) return "leave";
+  if (n.includes("HOLIDAY")) return "leave";
   if (n.includes("COVER")) return "cover";
-  if (n.includes("HOLIDAY") && n.includes("APPROVED")) return "leave";
   const st = shift.start_time.slice(0, 5);
   const et = normalizeEndTimeForGapLogic(shift.start_time, shift.end_time);
   /** Aligned with TeamRotaGrid + typical 08:00–20:00 “Day” block. */

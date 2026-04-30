@@ -121,3 +121,12 @@ CREATE TABLE IF NOT EXISTS overtime_report_config (
 INSERT INTO overtime_report_config (id)
   SELECT 1
   WHERE NOT EXISTS (SELECT 1 FROM overtime_report_config WHERE id = 1);
+
+-- Saved 5-week rota pattern per team (used by Admin pattern builder)
+CREATE TABLE IF NOT EXISTS team_rota_patterns (
+  team_number SMALLINT PRIMARY KEY,
+  pattern_weeks JSONB NOT NULL,
+  updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT team_rota_patterns_team_range CHECK (team_number BETWEEN 1 AND 5)
+);

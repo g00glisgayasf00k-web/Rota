@@ -14,8 +14,9 @@ import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 type Role = "admin" | "manager" | "employee";
 
 type TeamPosition = "supervisor" | "operator" | "member_1" | "member_2";
-type QuickShiftType = "day" | "night" | "training" | "rest_day" | "cover";
+type QuickShiftType = "day" | "night" | "training" | "rest_day" | "cover" | "holiday";
 type PatternCell = "rest_day" | "day" | "night" | "cover" | "training";
+type PatternWeeks = PatternCell[][];
 
 type AuthUser = {
   id: string;
@@ -174,6 +175,10 @@ const DEFAULT_PATTERN_WEEKS: PatternCell[][] = [
   ["day", "day", "day", "rest_day", "rest_day", "rest_day", "rest_day"],
   ["night", "night", "night", "rest_day", "rest_day", "rest_day", "rest_day"],
 ];
+
+function clonePatternWeeks(weeks: PatternWeeks): PatternWeeks {
+  return weeks.map((w) => [...w]) as PatternWeeks;
+}
 
 /** Renders a calendar date as dd/mm/yyyy (no time). Accepts YYYY-MM-DD or ISO strings. */
 function formatUkDate(input: string): string {
@@ -538,10 +543,12 @@ export default function Home() {
     teamNumber: 5,
     startDate: "2026-04-12",
     cycleCount: 11,
-    patternWeeks: DEFAULT_PATTERN_WEEKS.map((w) => [...w]),
+    patternWeeks: clonePatternWeeks(DEFAULT_PATTERN_WEEKS),
     applyTo: "team",
     singleUserId: "",
   });
+  const [patternLoading, setPatternLoading] = useState(false);
+  const [patternIsDefaultForTeam, setPatternIsDefaultForTeam] = useState(true);
 
   const [overtimeForm, setOvertimeForm] = useState({
     recipient_emails: "",
@@ -714,13 +721,19 @@ export default function Home() {
     const startTime =
       quickForm.shiftType === "night"
         ? "20:00"
-        : quickForm.shiftType === "day" || quickForm.shiftType === "rest_day" || quickForm.shiftType === "cover"
+        : quickForm.shiftType === "day" ||
+            quickForm.shiftType === "rest_day" ||
+            quickForm.shiftType === "cover" ||
+            quickForm.shiftType === "holiday"
           ? "08:00"
           : quickForm.startTime;
     const endTime =
       quickForm.shiftType === "night"
         ? "08:00"
-        : quickForm.shiftType === "day" || quickForm.shiftType === "rest_day" || quickForm.shiftType === "cover"
+        : quickForm.shiftType === "day" ||
+            quickForm.shiftType === "rest_day" ||
+            quickForm.shiftType === "cover" ||
+            quickForm.shiftType === "holiday"
           ? "20:00"
           : quickForm.endTime;
     return { startTime, endTime };
@@ -1021,6 +1034,8 @@ export default function Home() {
               ? "Rest Day"
               : quickForm.shiftType === "cover"
                 ? "Cover"
+                : quickForm.shiftType === "holiday"
+                  ? "Holiday"
               : quickForm.notes || "Training";
       const extraTags = [quickForm.overtime ? "Overtime" : "", quickForm.onCall ? "On-call" : ""]
         .filter(Boolean)
@@ -1386,8 +1401,59 @@ export default function Home() {
   function resetPatternBuilderToDefault() {
     setPatternBuilder((prev) => ({
       ...prev,
-      patternWeeks: DEFAULT_PATTERN_WEEKS.map((w) => [...w]),
+      patternWeeks: clonePatternWeeks(DEFAULT_PATTERN_WEEKS),
     }));
+  }
+
+  async function loadSavedPatternForTeam(teamNumber: number) {
+    if (!auth || !isManager) return;
+    setPatternLoading(true);
+    try {
+      const d = await apiRequest<{ patternWeeks: PatternWeeks; isDefault: boolean }>(
+        `/users/rota-patterns/${teamNumber}`,
+        {},
+        auth.token,
+      );
+      setPatternBuilder((prev) => ({
+        ...prev,
+        teamNumber,
+        patternWeeks: clonePatternWeeks(d.patternWeeks),
+      }));
+      setPatternIsDefaultForTeam(Boolean(d.isDefault));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load team pattern");
+      setPatternBuilder((prev) => ({
+        ...prev,
+        teamNumber,
+        patternWeeks: clonePatternWeeks(DEFAULT_PATTERN_WEEKS),
+      }));
+      setPatternIsDefaultForTeam(true);
+    } finally {
+      setPatternLoading(false);
+    }
+  }
+
+  async function savePatternForTeam() {
+    if (!auth || !isManager) return;
+    setLoading(true);
+    setError("");
+    setSuccess("");
+    try {
+      const result = await apiRequest<{ message: string }>(
+        `/users/rota-patterns/${patternBuilder.teamNumber}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ patternWeeks: patternBuilder.patternWeeks }),
+        },
+        auth.token,
+      );
+      setPatternIsDefaultForTeam(false);
+      setSuccess(result.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save team pattern");
+    } finally {
+      setLoading(false);
+    }
   }
 
   async function applyPatternFromBuilder() {
@@ -1422,6 +1488,53 @@ export default function Home() {
       setLoading(false);
     }
   }
+
+  async function deletePatternRotaFromBuilder() {
+    if (!auth || !isManager) return;
+    if (patternBuilder.applyTo === "user" && !patternBuilder.singleUserId) {
+      setError("Choose a person to delete their rota pattern range.");
+      return;
+    }
+    const targetLabel =
+      patternBuilder.applyTo === "user"
+        ? "this selected user"
+        : `all users in Team ${patternBuilder.teamNumber}`;
+    if (!window.confirm(`Delete generated pattern shifts for ${targetLabel}?`)) return;
+    setLoading(true);
+    setError("");
+    setSuccess("");
+    try {
+      const result = await apiRequest<{ message: string }>(
+        "/users/rota-delete-pattern",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            teamNumber: patternBuilder.teamNumber,
+            startDate: patternBuilder.startDate,
+            cycleCount: patternBuilder.cycleCount,
+            ...(patternBuilder.applyTo === "user" && patternBuilder.singleUserId
+              ? { userId: patternBuilder.singleUserId }
+              : {}),
+          }),
+        },
+        auth.token,
+      );
+      const seededWeekStart = startOfWeekSunday(new Date(`${patternBuilder.startDate}T00:00:00`));
+      setWeekStart(seededWeekStart);
+      await loadData(auth.token, auth.user.role_name, seededWeekStart, canEditShiftsInGrid);
+      setSuccess(result.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not delete pattern range");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!auth || !isManager) return;
+    void loadSavedPatternForTeam(patternBuilder.teamNumber);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth, isManager, patternBuilder.teamNumber]);
 
   async function runWeeklyOvertimeEmail() {
     if (!auth || !isManager) return;
@@ -2797,8 +2910,14 @@ export default function Home() {
               <div className="space-y-3 pt-1" role="tabpanel" aria-labelledby="admin-tab-overtime">
                 {isManager ? (
                   <div className="space-y-4">
-                    <p className="text-sm text-slate-400">
-                      Approve overtime on the <strong>Rota</strong> first. Each <strong>rota week</strong> is its own
+                    <div className="rounded-lg border border-slate-700 bg-white text-black p-4">
+                      <h3 className="text-base font-semibold">Overtime Processing Sheet</h3>
+                      <p className="mt-1 text-xs text-gray-700">
+                        Printable view for payroll checks and weekly overtime processing.
+                      </p>
+                    </div>
+                    <p className="text-sm text-slate-300">
+                      Approve for payment on the <strong>Rota</strong> first. Each <strong>rota week</strong> is its own
                       block: one row per employee, with that person&apos;s overtime shifts listed in date order. The
                       Sunday 08:00 and &quot;Send now&quot; email only covers the <strong>last completed</strong> rota
                       week (see dates below). Times include billable hours (12 h day/night, 10 h training).
@@ -2814,59 +2933,59 @@ export default function Home() {
                       </p>
                     )}
 
-                    <div>
-                      <h3 className="text-sm font-medium text-slate-200 mb-2">Approved — not in a report email yet</h3>
+                    <div className="rounded-lg border border-slate-700 bg-white text-black p-4">
+                      <h3 className="text-sm font-semibold mb-2">Approved — Not Yet Emailed</h3>
                       {overtimeQueueLoading || overtimeSettingsLoading ? (
-                        <p className="text-sm text-slate-500">Loading…</p>
+                        <p className="text-sm text-gray-600">Loading…</p>
                       ) : overtimeQueue ? (
                         <>
-                          <div className="text-xs text-slate-500 mb-2 space-y-0.5">
+                          <div className="text-xs text-gray-700 mb-3 space-y-0.5">
                             <p>
-                              <span className="text-slate-400">Emailed on Sunday / &quot;Send now&quot; covers:</span>{" "}
+                              <span className="text-gray-600">Emailed on Sunday / &quot;Send now&quot; covers:</span>{" "}
                               {formatUkDate(overtimeQueue.last_completed_week?.from ?? overtimeQueue.week_from)} –{" "}
                               {formatUkDate(overtimeQueue.last_completed_week?.to ?? overtimeQueue.week_to)}
                             </p>
                             {overtimeQueue.current_rota_week && (
                               <p>
-                                <span className="text-slate-400">Current rota week (Sun–Sat with today in it):</span>{" "}
+                                <span className="text-gray-600">Current rota week (Sun–Sat with today in it):</span>{" "}
                                 {formatUkDate(overtimeQueue.current_rota_week.from)} –{" "}
                                 {formatUkDate(overtimeQueue.current_rota_week.to)}
                               </p>
                             )}
                           </div>
                           {overtimeQueue.weeks.length === 0 ? (
-                            <p className="text-sm text-slate-400">
+                            <p className="text-sm text-gray-700">
                               None yet. On the Rota, the shift must include &quot;Overtime&quot; in its note, then click
-                              Approve overtime. Refresh this tab after saving.
+                              Approve for payment. Refresh this tab after saving.
                             </p>
                           ) : (
-                            <div className="space-y-6">
+                            <div className="space-y-4">
                               {overtimeQueue.weeks.map((week) => (
-                                <div key={`${week.week_from}-${week.week_to}`}>
-                                  <h4 className="text-xs font-medium text-slate-300 mb-2">
+                                <div key={`${week.week_from}-${week.week_to}`} className="rounded border border-gray-300">
+                                  <h4 className="text-xs font-semibold text-black px-3 py-2 border-b border-gray-300 bg-gray-100">
                                     Rota week {formatUkDate(week.week_from)} – {formatUkDate(week.week_to)}
                                   </h4>
-                                  <div className="overflow-x-auto rounded-md border border-slate-800">
-                                    <table className="w-full text-sm text-left min-w-[36rem]">
+                                  <div className="overflow-x-auto">
+                                    <table className="w-full text-sm text-left min-w-[42rem] border-collapse">
                                       <thead>
-                                        <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400 text-xs">
-                                          <th className="px-3 py-2 font-medium">Employee</th>
-                                          <th className="px-3 py-2 font-medium">Team</th>
-                                          <th className="px-3 py-2 font-medium">Overtime (in date order)</th>
-                                          <th className="px-3 py-2 font-medium">Notes</th>
+                                        <tr className="text-xs bg-gray-50">
+                                          <th className="px-3 py-2 font-semibold border-b border-gray-300 border-r border-gray-300">Employee</th>
+                                          <th className="px-3 py-2 font-semibold border-b border-gray-300 border-r border-gray-300">Team</th>
+                                          <th className="px-3 py-2 font-semibold border-b border-gray-300 border-r border-gray-300">Overtime (date order)</th>
+                                          <th className="px-3 py-2 font-semibold border-b border-gray-300">Notes</th>
                                         </tr>
                                       </thead>
                                       <tbody>
                                         {week.employees.map((emp) => (
                                           <tr
                                             key={`${week.week_from}-${emp.user_id}`}
-                                            className="border-b border-slate-800/80 last:border-0 align-top"
+                                            className="align-top last:border-b-0"
                                           >
-                                            <td className="px-3 py-2 text-slate-200 whitespace-nowrap">{emp.full_name}</td>
-                                            <td className="px-3 py-2 text-slate-400 whitespace-nowrap">
+                                            <td className="px-3 py-2 whitespace-nowrap border-b border-gray-200 border-r border-gray-300">{emp.full_name}</td>
+                                            <td className="px-3 py-2 whitespace-nowrap border-b border-gray-200 border-r border-gray-300">
                                               {emp.team_number ?? "—"}
                                             </td>
-                                            <td className="px-3 py-2 text-slate-200 font-mono text-xs">
+                                            <td className="px-3 py-2 font-mono text-xs border-b border-gray-200 border-r border-gray-300">
                                               <div className="flex flex-col gap-1">
                                                 {emp.shifts.map((s) => (
                                                   <div key={s.id}>
@@ -2875,7 +2994,7 @@ export default function Home() {
                                                 ))}
                                               </div>
                                             </td>
-                                            <td className="px-3 py-2 text-slate-400 text-xs break-words max-w-xs">
+                                            <td className="px-3 py-2 text-xs break-words max-w-xs border-b border-gray-200">
                                               <div className="flex flex-col gap-1">
                                                 {emp.shifts.map((s) => (
                                                   <div key={s.id}>{s.notes}</div>
@@ -2896,7 +3015,7 @@ export default function Home() {
                     </div>
 
                     <form
-                      className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/40 p-4"
+                      className="space-y-2 rounded-lg border border-slate-700 bg-slate-950/40 p-4"
                       onSubmit={(e) => {
                         e.preventDefault();
                         void saveOvertimeSettings();
@@ -3060,12 +3179,19 @@ export default function Home() {
                     <button
                       type="button"
                       className="rounded-md bg-slate-700 px-3 py-2 text-sm font-semibold hover:bg-slate-600 disabled:opacity-50"
-                      disabled={loading}
-                      onClick={resetPatternBuilderToDefault}
+                      disabled={loading || patternLoading}
+                      onClick={() => void savePatternForTeam()}
                     >
-                      Reset to default
+                      Save to Team
                     </button>
                   </div>
+                  <p className="text-xs text-slate-400">
+                    {patternLoading
+                      ? "Loading saved team pattern…"
+                      : patternIsDefaultForTeam
+                        ? "Team is using default pattern (not saved yet)."
+                        : "Loaded saved team pattern."}
+                  </p>
                   <div className="overflow-x-auto">
                     <table className="min-w-[760px] w-full table-fixed border-collapse text-xs">
                       <thead>
@@ -3131,11 +3257,32 @@ export default function Home() {
                       className="rounded-md bg-indigo-600 px-3 py-2 text-sm font-semibold hover:bg-indigo-500 disabled:opacity-50"
                       disabled={
                         loading ||
+                        patternLoading ||
                         (patternBuilder.applyTo === "user" && !patternBuilder.singleUserId)
                       }
                       onClick={() => void applyPatternFromBuilder()}
                     >
                       Apply pattern
+                    </button>
+                    <button
+                      type="button"
+                      className="rounded-md bg-rose-700 px-3 py-2 text-sm font-semibold hover:bg-rose-600 disabled:opacity-50"
+                      disabled={
+                        loading ||
+                        patternLoading ||
+                        (patternBuilder.applyTo === "user" && !patternBuilder.singleUserId)
+                      }
+                      onClick={() => void deletePatternRotaFromBuilder()}
+                    >
+                      Delete rota for {patternBuilder.applyTo === "user" ? "user" : "team"}
+                    </button>
+                    <button
+                      type="button"
+                      className="rounded-md bg-slate-700 px-3 py-2 text-sm font-semibold hover:bg-slate-600 disabled:opacity-50"
+                      disabled={loading || patternLoading}
+                      onClick={resetPatternBuilderToDefault}
+                    >
+                      Load default into editor
                     </button>
                   </div>
                 </div>
@@ -3452,13 +3599,17 @@ export default function Home() {
                         ...f,
                         shiftType: e.target.value as QuickShiftType,
                         startTime:
-                          e.target.value === "day" || e.target.value === "rest_day"
+                          e.target.value === "day" ||
+                          e.target.value === "rest_day" ||
+                          e.target.value === "holiday"
                             ? "08:00"
                             : e.target.value === "night"
                               ? "20:00"
                               : f.startTime,
                         endTime:
-                          e.target.value === "day" || e.target.value === "rest_day"
+                          e.target.value === "day" ||
+                          e.target.value === "rest_day" ||
+                          e.target.value === "holiday"
                             ? "20:00"
                             : e.target.value === "night"
                               ? "08:00"
@@ -3470,6 +3621,8 @@ export default function Home() {
                               ? "Nights"
                               : e.target.value === "rest_day"
                                 ? "Rest Day"
+                                : e.target.value === "holiday"
+                                  ? "Holiday"
                                 : f.notes,
                       }))
                     }
@@ -3478,6 +3631,7 @@ export default function Home() {
                     <option value="night">Nights</option>
                     <option value="rest_day">Rest Day</option>
                     <option value="cover">Cover</option>
+                    <option value="holiday">Holiday</option>
                     <option value="training">Training</option>
                   </select>
                 </label>
@@ -3513,6 +3667,8 @@ export default function Home() {
                         ? "Night shift: 20:00-08:00"
                         : quickForm.shiftType === "cover"
                           ? "Cover shift: 08:00-20:00"
+                          : quickForm.shiftType === "holiday"
+                            ? "Holiday shift: 08:00-20:00"
                         : "Rest Day shift: 08:00-20:00"}
                   </p>
                 )}
