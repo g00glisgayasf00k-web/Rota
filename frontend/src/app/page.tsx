@@ -4,6 +4,7 @@ import { PickerField } from "@/components/PickerField";
 import {
   TeamRotaGrid,
   isSplitNightMorningTail,
+  type RotaLineOverstaff,
   type RosterUser,
   type ShiftRow,
 } from "@/components/TeamRotaGrid";
@@ -14,6 +15,7 @@ type Role = "admin" | "manager" | "employee";
 
 type TeamPosition = "supervisor" | "operator" | "member_1" | "member_2";
 type QuickShiftType = "day" | "night" | "training" | "rest_day" | "cover";
+type PatternCell = "rest_day" | "day" | "night" | "cover" | "training";
 
 type AuthUser = {
   id: string;
@@ -71,12 +73,21 @@ type WeekRotaCoverage = {
   from: string;
   to: string;
   gap_count: number;
+  overstaff_count: number;
   gaps: {
     date: string;
     position_key: string;
     position_label: string;
     kind: "vacant" | "missing_shift" | "not_on_required_shift";
     duty: "day" | "night";
+  }[];
+  overstaff: {
+    date: string;
+    position_key: string;
+    position_label: string;
+    duty: "day" | "night";
+    assigned_count: number;
+    excess_count: number;
   }[];
 };
 
@@ -147,6 +158,22 @@ type OvertimeQueueWeek = {
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000";
 const TEAM_POSITIONS = ["supervisor", "operator", "member_1", "member_2"] as const;
+const PATTERN_CELL_ORDER: PatternCell[] = ["rest_day", "day", "night", "cover", "training"];
+const PATTERN_CELL_META: Record<PatternCell, { label: string; className: string }> = {
+  rest_day: { label: "Rest", className: "bg-slate-700 text-slate-100" },
+  day: { label: "Day", className: "bg-yellow-500/70 text-yellow-50" },
+  night: { label: "Night", className: "bg-indigo-600/80 text-indigo-50" },
+  cover: { label: "Cover", className: "bg-cyan-700/80 text-cyan-50" },
+  training: { label: "Training", className: "bg-rose-700/80 text-rose-50" },
+};
+const WEEKDAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const DEFAULT_PATTERN_WEEKS: PatternCell[][] = [
+  ["rest_day", "rest_day", "rest_day", "night", "night", "night", "night"],
+  ["rest_day", "rest_day", "rest_day", "day", "day", "day", "day"],
+  ["cover", "cover", "cover", "cover", "cover", "cover", "cover"],
+  ["day", "day", "day", "rest_day", "rest_day", "rest_day", "rest_day"],
+  ["night", "night", "night", "rest_day", "rest_day", "rest_day", "rest_day"],
+];
 
 /** Renders a calendar date as dd/mm/yyyy (no time). Accepts YYYY-MM-DD or ISO strings. */
 function formatUkDate(input: string): string {
@@ -458,6 +485,10 @@ export default function Home() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [weekRotaCoverage, setWeekRotaCoverage] = useState<WeekRotaCoverage | null>(null);
   const rotaGapsListForWeek = useMemo(() => weekRotaCoverage?.gaps ?? [], [weekRotaCoverage]);
+  const rotaOverstaffListForWeek = useMemo<RotaLineOverstaff[]>(
+    () => weekRotaCoverage?.overstaff ?? [],
+    [weekRotaCoverage],
+  );
   const [profileForm, setProfileForm] = useState({
     fullName: "",
     address: "",
@@ -496,15 +527,20 @@ export default function Home() {
     const start = toLocalISODate(new Date());
     return { startDate: start, endDate: addOneLocalCalendarDay(start), reason: "" };
   });
-  const [populateForm, setPopulateForm] = useState({
+  const [patternBuilder, setPatternBuilder] = useState<{
+    teamNumber: number;
+    startDate: string;
+    cycleCount: number;
+    patternWeeks: PatternCell[][];
+    applyTo: "team" | "user";
+    singleUserId: string;
+  }>({
     teamNumber: 5,
     startDate: "2026-04-12",
     cycleCount: 11,
-  });
-  const [populateUserForm, setPopulateUserForm] = useState({
-    userId: "",
-    startDate: "2026-04-12",
-    cycleCount: 11,
+    patternWeeks: DEFAULT_PATTERN_WEEKS.map((w) => [...w]),
+    applyTo: "team",
+    singleUserId: "",
   });
 
   const [overtimeForm, setOvertimeForm] = useState({
@@ -1338,55 +1374,50 @@ export default function Home() {
     }
   }
 
-  async function populateFutureRota() {
-    if (!auth || !isManager) return;
-    setLoading(true);
-    setError("");
-    setSuccess("");
-    try {
-      const result = await apiRequest<{ message: string }>(
-        "/users/rota-populate",
-        {
-          method: "POST",
-          body: JSON.stringify(populateForm),
-        },
-        auth.token,
-      );
-      const seededWeekStart = startOfWeekSunday(new Date(`${populateForm.startDate}T00:00:00`));
-      setWeekStart(seededWeekStart);
-      await loadData(auth.token, auth.user.role_name, seededWeekStart, canEditShiftsInGrid);
-      setSuccess(result.message);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to populate rota");
-    } finally {
-      setLoading(false);
-    }
+  function updatePatternCell(weekIndex: number, dayIndex: number, value: PatternCell) {
+    setPatternBuilder((prev) => ({
+      ...prev,
+      patternWeeks: prev.patternWeeks.map((week, w) =>
+        w === weekIndex ? week.map((cell, d) => (d === dayIndex ? value : cell)) : week,
+      ),
+    }));
   }
 
-  async function populateUserRota() {
+  function resetPatternBuilderToDefault() {
+    setPatternBuilder((prev) => ({
+      ...prev,
+      patternWeeks: DEFAULT_PATTERN_WEEKS.map((w) => [...w]),
+    }));
+  }
+
+  async function applyPatternFromBuilder() {
     if (!auth || !isManager) return;
-    if (!populateUserForm.userId) {
-      setError("Pick a user to populate.");
+    if (patternBuilder.applyTo === "user" && !patternBuilder.singleUserId) {
+      setError("Choose a person, or switch apply scope to the whole team.");
       return;
     }
     setLoading(true);
     setError("");
     setSuccess("");
     try {
+      const { applyTo, singleUserId, ...payload } = patternBuilder;
       const result = await apiRequest<{ message: string }>(
-        "/users/rota-populate-user",
+        "/users/rota-populate-pattern",
         {
           method: "POST",
-          body: JSON.stringify(populateUserForm),
+          body: JSON.stringify({
+            ...payload,
+            ...(applyTo === "user" && singleUserId ? { userId: singleUserId } : {}),
+          }),
         },
         auth.token,
       );
-      const seededWeekStart = startOfWeekSunday(new Date(`${populateUserForm.startDate}T00:00:00`));
+      const seededWeekStart = startOfWeekSunday(new Date(`${patternBuilder.startDate}T00:00:00`));
       setWeekStart(seededWeekStart);
       await loadData(auth.token, auth.user.role_name, seededWeekStart, canEditShiftsInGrid);
       setSuccess(result.message);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to populate user rota");
+      setError(err instanceof Error ? err.message : "Failed to apply pattern");
     } finally {
       setLoading(false);
     }
@@ -1647,14 +1678,15 @@ export default function Home() {
     setSuccess("");
     try {
       const result = await apiRequest<{ message: string }>(
-        "/users/rota-populate-user",
+        "/users/rota-populate-pattern",
         {
           method: "POST",
           body: JSON.stringify({
-            userId: target.id,
+            teamNumber: draft.teamNumber,
             startDate: draft.startDate,
             cycleCount: draft.cycleCount,
-            teamNumber: draft.teamNumber,
+            patternWeeks: DEFAULT_PATTERN_WEEKS.map((w) => [...w]),
+            userId: target.id,
           }),
         },
         auth.token,
@@ -2918,109 +2950,194 @@ export default function Home() {
 
             {adminSubTab === "shiftPatterns" && isManager && (
               <div className="space-y-2 pt-1" role="tabpanel" aria-labelledby="admin-tab-shiftPatterns">
-                <h3 className="text-sm font-medium text-slate-200">Populate from repeating pattern</h3>
+                <h3 className="text-sm font-medium text-slate-200">Rota pattern builder (5-week rolling)</h3>
                 <p className="text-sm text-slate-500">
-                  Seeds the 5-week shift pattern from the week you start on. After running, the Rota tab will jump to
-                  that week.
+                  Build a 5-week pattern, choose whether to apply it to a whole team or one employee on that team, set how
+                  many rolling cycles to fill, then apply. The Rota tab jumps to the pattern start week when done.
                 </p>
-                <div className="rounded-md border border-slate-700 bg-slate-950/40 p-3 flex flex-wrap items-end gap-2">
-                  <label className="flex flex-col cursor-pointer">
-                    <span className="text-xs text-slate-400 mb-1">Team</span>
-                    <select
-                      className="min-h-10 min-w-[7.5rem] rounded-md bg-slate-800 px-2 py-1.5 text-sm"
-                      value={populateForm.teamNumber}
-                      onChange={(event) =>
-                        setPopulateForm((prev) => ({ ...prev, teamNumber: Number(event.target.value) }))
-                      }
-                    >
-                      {[1, 2, 3, 4, 5].map((n) => (
-                        <option key={n} value={n}>
-                          Team {n}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="flex flex-col cursor-pointer">
-                    <span className="text-xs text-slate-400 mb-1">Start date</span>
-                    <PickerField
-                      className="w-full min-w-[9.5rem] rounded-md bg-slate-800 px-2 py-1.5 text-sm"
-                      type="date"
-                      value={populateForm.startDate}
-                      onChange={(event) => setPopulateForm((prev) => ({ ...prev, startDate: event.target.value }))}
-                    />
-                  </label>
-                  <label className="flex flex-col cursor-pointer">
-                    <span className="text-xs text-slate-400 mb-1">5-week cycles</span>
-                    <input
-                      className="min-h-10 rounded-md bg-slate-800 px-2 py-1.5 text-sm w-28"
-                      type="number"
-                      min={1}
-                      max={30}
-                      value={populateForm.cycleCount}
-                      onChange={(event) =>
-                        setPopulateForm((prev) => ({ ...prev, cycleCount: Number(event.target.value) || 11 }))
-                      }
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className="rounded-md bg-indigo-600 px-3 py-2 text-sm font-semibold hover:bg-indigo-500 disabled:opacity-50"
-                    disabled={loading}
-                    onClick={() => void populateFutureRota()}
-                  >
-                    Populate future rota
-                  </button>
-                </div>
-                <div className="rounded-md border border-slate-700 bg-slate-950/40 p-3 flex flex-wrap items-end gap-2">
-                  <label className="flex flex-col cursor-pointer min-w-[16rem]">
-                    <span className="text-xs text-slate-400 mb-1">User (single row only)</span>
-                    <select
-                      className="min-h-10 rounded-md bg-slate-800 px-2 py-1.5 text-sm"
-                      value={populateUserForm.userId}
-                      onChange={(event) => setPopulateUserForm((prev) => ({ ...prev, userId: event.target.value }))}
-                    >
-                      <option value="">Select user</option>
-                      {users
-                        .filter((u) => u.role_name === "employee")
-                        .sort((a, b) => a.full_name.localeCompare(b.full_name))
-                        .map((u) => (
-                          <option key={u.id} value={u.id}>
-                            {u.full_name}
-                            {u.team_number != null ? ` (Team ${u.team_number})` : ""}
+                <div className="rounded-md border border-slate-700 bg-slate-950/40 p-3 space-y-3">
+                  <div className="flex flex-wrap items-end gap-2">
+                    <label className="flex flex-col cursor-pointer">
+                      <span className="text-xs text-slate-400 mb-1">Team</span>
+                      <select
+                        className="min-h-10 min-w-[7.5rem] rounded-md bg-slate-800 px-2 py-1.5 text-sm"
+                        value={patternBuilder.teamNumber}
+                        onChange={(event) => {
+                          const teamNumber = Number(event.target.value);
+                          setPatternBuilder((prev) => ({
+                            ...prev,
+                            teamNumber,
+                            singleUserId: "",
+                          }));
+                        }}
+                      >
+                        {[1, 2, 3, 4, 5].map((n) => (
+                          <option key={n} value={n}>
+                            Team {n}
                           </option>
                         ))}
-                    </select>
-                  </label>
-                  <label className="flex flex-col cursor-pointer">
-                    <span className="text-xs text-slate-400 mb-1">Start date</span>
-                    <PickerField
-                      className="w-full min-w-[9.5rem] rounded-md bg-slate-800 px-2 py-1.5 text-sm"
-                      type="date"
-                      value={populateUserForm.startDate}
-                      onChange={(event) => setPopulateUserForm((prev) => ({ ...prev, startDate: event.target.value }))}
-                    />
-                  </label>
-                  <label className="flex flex-col cursor-pointer">
-                    <span className="text-xs text-slate-400 mb-1">5-week cycles</span>
-                    <input
-                      className="min-h-10 rounded-md bg-slate-800 px-2 py-1.5 text-sm w-28"
-                      type="number"
-                      min={1}
-                      max={30}
-                      value={populateUserForm.cycleCount}
-                      onChange={(event) =>
-                        setPopulateUserForm((prev) => ({ ...prev, cycleCount: Number(event.target.value) || 11 }))
+                      </select>
+                    </label>
+                    <fieldset className="flex flex-col gap-1 border-0 p-0 m-0 min-w-[11rem]">
+                      <legend className="text-xs text-slate-400 mb-1">Apply to</legend>
+                      <div className="flex flex-wrap gap-3 text-sm">
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="radio"
+                            name="pattern-apply-scope"
+                            className="accent-indigo-500"
+                            checked={patternBuilder.applyTo === "team"}
+                            onChange={() =>
+                              setPatternBuilder((prev) => ({ ...prev, applyTo: "team", singleUserId: "" }))
+                            }
+                          />
+                          Whole team
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="radio"
+                            name="pattern-apply-scope"
+                            className="accent-indigo-500"
+                            checked={patternBuilder.applyTo === "user"}
+                            onChange={() =>
+                              setPatternBuilder((prev) => ({ ...prev, applyTo: "user" }))
+                            }
+                          />
+                          One person
+                        </label>
+                      </div>
+                    </fieldset>
+                    {patternBuilder.applyTo === "user" && (
+                      <label className="flex flex-col cursor-pointer min-w-[14rem] flex-1">
+                        <span className="text-xs text-slate-400 mb-1">Employee on this team</span>
+                        <select
+                          className="min-h-10 rounded-md bg-slate-800 px-2 py-1.5 text-sm"
+                          value={patternBuilder.singleUserId}
+                          onChange={(event) =>
+                            setPatternBuilder((prev) => ({ ...prev, singleUserId: event.target.value }))
+                          }
+                        >
+                          <option value="">Select employee…</option>
+                          {users
+                            .filter(
+                              (u) =>
+                                u.role_name === "employee" && u.team_number === patternBuilder.teamNumber,
+                            )
+                            .sort((a, b) => a.full_name.localeCompare(b.full_name))
+                            .map((u) => (
+                              <option key={u.id} value={u.id}>
+                                {u.full_name}
+                                {u.team_position ? ` · ${u.team_position.replace(/_/g, " ")}` : ""}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                    )}
+                    <label className="flex flex-col cursor-pointer">
+                      <span className="text-xs text-slate-400 mb-1">Pattern start date</span>
+                      <PickerField
+                        className="w-full min-w-[9.5rem] rounded-md bg-slate-800 px-2 py-1.5 text-sm"
+                        type="date"
+                        value={patternBuilder.startDate}
+                        onChange={(event) =>
+                          setPatternBuilder((prev) => ({ ...prev, startDate: event.target.value }))
+                        }
+                      />
+                    </label>
+                    <label className="flex flex-col cursor-pointer">
+                      <span className="text-xs text-slate-400 mb-1">5-week cycles</span>
+                      <input
+                        className="min-h-10 rounded-md bg-slate-800 px-2 py-1.5 text-sm w-28"
+                        type="number"
+                        min={1}
+                        max={30}
+                        value={patternBuilder.cycleCount}
+                        onChange={(event) =>
+                          setPatternBuilder((prev) => ({ ...prev, cycleCount: Number(event.target.value) || 11 }))
+                        }
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="rounded-md bg-slate-700 px-3 py-2 text-sm font-semibold hover:bg-slate-600 disabled:opacity-50"
+                      disabled={loading}
+                      onClick={resetPatternBuilderToDefault}
+                    >
+                      Reset to default
+                    </button>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="min-w-[760px] w-full table-fixed border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-800/80">
+                          <th className="border border-slate-700 px-2 py-1.5 text-left font-semibold text-slate-200">
+                            Week
+                          </th>
+                          {WEEKDAY_SHORT.map((dayLabel) => (
+                            <th
+                              key={dayLabel}
+                              className="border border-slate-700 px-2 py-1.5 text-center font-semibold text-slate-200"
+                            >
+                              {dayLabel}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {patternBuilder.patternWeeks.map((week, weekIndex) => (
+                          <tr key={`pattern-week-${weekIndex}`} className="odd:bg-slate-900/20">
+                            <th className="border border-slate-700 px-2 py-1.5 text-left text-slate-300">
+                              Week {weekIndex + 1}
+                            </th>
+                            {week.map((cell, dayIndex) => (
+                              <td key={`pattern-${weekIndex}-${dayIndex}`} className="border border-slate-700 p-1.5">
+                                <select
+                                  className={`min-h-9 w-full rounded-md px-2 py-1 text-xs font-medium ${PATTERN_CELL_META[cell].className}`}
+                                  value={cell}
+                                  onChange={(event) =>
+                                    updatePatternCell(
+                                      weekIndex,
+                                      dayIndex,
+                                      event.target.value as PatternCell,
+                                    )
+                                  }
+                                >
+                                  {PATTERN_CELL_ORDER.map((opt) => (
+                                    <option key={opt} value={opt}>
+                                      {PATTERN_CELL_META[opt].label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="flex flex-wrap gap-2 text-xs">
+                    {PATTERN_CELL_ORDER.map((k) => (
+                      <span
+                        key={k}
+                        className={`inline-flex items-center rounded px-2 py-1 font-medium ${PATTERN_CELL_META[k].className}`}
+                      >
+                        {PATTERN_CELL_META[k].label}
+                      </span>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      className="rounded-md bg-indigo-600 px-3 py-2 text-sm font-semibold hover:bg-indigo-500 disabled:opacity-50"
+                      disabled={
+                        loading ||
+                        (patternBuilder.applyTo === "user" && !patternBuilder.singleUserId)
                       }
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className="rounded-md bg-blue-600 px-3 py-2 text-sm font-semibold hover:bg-blue-500 disabled:opacity-50"
-                    disabled={loading || !populateUserForm.userId}
-                    onClick={() => void populateUserRota()}
-                  >
-                    Populate selected user
-                  </button>
+                      onClick={() => void applyPatternFromBuilder()}
+                    >
+                      Apply pattern
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -3146,6 +3263,7 @@ export default function Home() {
             onApproveOvertime={(s) => void approveOvertimeForReport(s)}
             showRotaLineGapsRow={canEditShiftsInGrid}
             rotaLineGapsForWeek={rotaGapsListForWeek}
+            rotaLineOverstaffForWeek={rotaOverstaffListForWeek}
           />
           </section>
         )}

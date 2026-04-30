@@ -17,6 +17,16 @@ export type StaffingGap = {
   duty: "day" | "night";
 };
 
+export type StaffingOverstaff = {
+  date: string;
+  position_key: RostaPositionKey;
+  duty: "day" | "night";
+  /** How many people in this roster role are on the same duty block. */
+  assigned_count: number;
+  /** How many are above required line capacity (always >= 1). */
+  excess_count: number;
+};
+
 export type RosterUserRow = {
   id: string;
   team_number: number | null;
@@ -139,7 +149,11 @@ type CellKind = "vacant" | "rd" | "training" | "leave" | "cover" | "day" | "nigh
 export function proposedRotaLineDutyImpact(shift: ShiftRowForGap): "day" | "night" | "none" {
   const k = classifyShift(shift);
   if (k === "night") return "night";
-  if (k === "day" || k === "cover" || k === "training" || k === "other") return "day";
+  /**
+   * "Cover" placeholders must not satisfy rota-line staffing.
+   * They represent an unfilled spot pending assignment.
+   */
+  if (k === "day" || k === "training" || k === "other") return "day";
   return "none";
 }
 
@@ -166,7 +180,7 @@ function classifyShift(shift: ShiftRowForGap | undefined): CellKind {
 function hasDayDutyCoverage(shifts: ShiftRowForGap[], userId: string, date: string): boolean {
   for (const s of shiftsOnDay(shifts, userId, date)) {
     const k = classifyShift(s);
-    if (k === "day" || k === "cover" || k === "training" || k === "other") return true;
+    if (k === "day" || k === "training" || k === "other") return true;
   }
   return false;
 }
@@ -235,6 +249,47 @@ export function listRotaLineRoleGaps(
       for (const duty of (["day", "night"] as const)) {
         const kind = roleLineGapToEmit(people, duty, shifts, date);
         if (kind) out.push({ date, position_key: key, kind, duty });
+      }
+    }
+  }
+  const posIdx = (k: RostaPositionKey) => ROSTA_POSITION_KEYS.indexOf(k);
+  out.sort(
+    (a, b) =>
+      a.date.localeCompare(b.date) ||
+      (a.duty === b.duty ? 0 : a.duty === "day" ? -1 : 1) ||
+      posIdx(a.position_key) - posIdx(b.position_key),
+  );
+  return out;
+}
+
+/**
+ * Overstaff for the same org-wide rota line: each duty block needs exactly one person for each role.
+ * Emit an item when more than one person in the same role is on the same day/night block.
+ */
+export function listRotaLineRoleOverstaff(
+  users: RosterUserRow[],
+  shifts: ShiftRowForGap[],
+  fromYmd: string,
+  toYmd: string,
+): StaffingOverstaff[] {
+  const days = eachYmdInRangeInclusive(fromYmd, toYmd);
+  const out: StaffingOverstaff[] = [];
+  for (const date of days) {
+    for (const key of ROSTA_POSITION_KEYS) {
+      const people = usersWithRostaPosition(users, key);
+      for (const duty of (["day", "night"] as const)) {
+        const assignedCount = people.filter((u) =>
+          duty === "day" ? hasDayDutyCoverage(shifts, u.id, date) : hasNightDutyCoverage(shifts, u.id, date),
+        ).length;
+        if (assignedCount > 1) {
+          out.push({
+            date,
+            position_key: key,
+            duty,
+            assigned_count: assignedCount,
+            excess_count: assignedCount - 1,
+          });
+        }
       }
     }
   }

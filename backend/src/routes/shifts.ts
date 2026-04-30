@@ -4,6 +4,7 @@ import type { PoolClient } from "pg";
 import { pool, query } from "../lib/db";
 import {
   listRotaLineRoleGaps,
+  listRotaLineRoleOverstaff,
   rosterPositionLabel,
   shouldWarnRotaOverstaff,
   type RosterUserRow,
@@ -319,16 +320,26 @@ router.get("/coverage-gaps", async (req, res) => {
     ),
   ]);
   const gaps = listRotaLineRoleGaps(rosterUsers.rows, gapShifts.rows, from, to);
+  const overstaff = listRotaLineRoleOverstaff(rosterUsers.rows, gapShifts.rows, from, to);
   return res.json({
     from,
     to,
     gap_count: gaps.length,
+    overstaff_count: overstaff.length,
     gaps: gaps.map((g) => ({
       date: g.date,
       position_key: g.position_key,
       position_label: rosterPositionLabel(g.position_key),
       kind: g.kind,
       duty: g.duty,
+    })),
+    overstaff: overstaff.map((o) => ({
+      date: o.date,
+      position_key: o.position_key,
+      position_label: rosterPositionLabel(o.position_key),
+      duty: o.duty,
+      assigned_count: o.assigned_count,
+      excess_count: o.excess_count,
     })),
   });
 });

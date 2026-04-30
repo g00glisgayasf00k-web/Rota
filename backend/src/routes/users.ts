@@ -51,10 +51,14 @@ const holidayStatusSchema = z.object({
   status: z.enum(["pending", "approved", "rejected"]),
 });
 
-const populateRotaSchema = z.object({
+const patternDaySchema = z.enum(["rest_day", "day", "night", "cover", "training"]);
+const customPatternPopulateSchema = z.object({
   teamNumber: z.number().int().min(1).max(5),
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   cycleCount: z.number().int().min(1).max(30).default(11),
+  patternWeeks: z.array(z.array(patternDaySchema).length(7)).length(5),
+  /** When set, only this user is populated; must belong to teamNumber. */
+  userId: z.string().uuid().optional(),
 });
 
 const populateUserRotaSchema = z.object({
@@ -64,15 +68,7 @@ const populateUserRotaSchema = z.object({
   teamNumber: z.number().int().min(1).max(5).optional(),
 });
 
-type ShiftLabel = "rest_day" | "day" | "night" | "cover";
-
-const FIVE_WEEK_PATTERN: ShiftLabel[][] = [
-  ["rest_day", "rest_day", "rest_day", "night", "night", "night", "night"],
-  ["rest_day", "rest_day", "rest_day", "day", "day", "day", "day"],
-  ["cover", "cover", "cover", "cover", "cover", "cover", "cover"],
-  ["day", "day", "day", "rest_day", "rest_day", "rest_day", "rest_day"],
-  ["night", "night", "night", "rest_day", "rest_day", "rest_day", "rest_day"],
-];
+type PatternShiftLabel = z.infer<typeof patternDaySchema>;
 
 function toISO(date: Date): string {
   return date.toISOString().slice(0, 10);
@@ -82,6 +78,72 @@ function addDaysIso(isoDate: string, days: number): string {
   const d = new Date(`${isoDate}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + days);
   return toISO(d);
+}
+
+async function insertPatternLabelShift(
+  client: PoolClient,
+  userId: string,
+  shiftDate: string,
+  label: PatternShiftLabel,
+  createdBy: string | null,
+) {
+  if (label === "rest_day" || label === "day" || label === "cover" || label === "training") {
+    const startTime = "08:00";
+    const endTime = "20:00";
+    const notes =
+      label === "rest_day"
+        ? "Rest Day"
+        : label === "day"
+          ? "Day"
+          : label === "cover"
+            ? "Cover"
+            : "Training";
+    await client.query(
+      `INSERT INTO shifts (user_id, shift_date, start_time, end_time, notes, created_by)
+       SELECT $1, $2, $3, $4, $5, $6
+       WHERE NOT EXISTS (
+         SELECT 1
+         FROM shifts
+         WHERE user_id = $1
+           AND shift_date = $2::date
+           AND start_time = $3::time
+           AND end_time = $4::time
+       )`,
+      [userId, shiftDate, startTime, endTime, notes, createdBy],
+    );
+    return 1;
+  }
+
+  // Night shift is stored as two rows to satisfy DB row-level time constraint.
+  const nextCalDay = addDaysIso(shiftDate, 1);
+  await client.query(
+    `INSERT INTO shifts (user_id, shift_date, start_time, end_time, notes, created_by)
+     SELECT $1, $2, '20:00', '24:00', 'Nights', $3
+     WHERE NOT EXISTS (
+       SELECT 1
+       FROM shifts
+       WHERE user_id = $1
+         AND shift_date = $2::date
+         AND start_time = '20:00'::time
+         AND end_time = '24:00'::time
+     )`,
+    [userId, shiftDate, createdBy],
+  );
+  await client.query(
+    `INSERT INTO shifts (user_id, shift_date, start_time, end_time, notes, created_by)
+     SELECT $1, $2, '00:00', '08:00', 'Nights', $3
+     WHERE NOT EXISTS (
+       SELECT 1
+       FROM shifts
+       WHERE user_id = $1
+         AND shift_date = $2::date
+         AND start_time = '00:00'::time
+         AND end_time = '08:00'::time
+         AND notes ILIKE '%Nights%'
+     )`,
+    [userId, nextCalDay, createdBy],
+  );
+  return 2;
 }
 
 const createRosterUserSchema = z.object({
@@ -953,190 +1015,70 @@ router.post("/roster-create", async (req, res) => {
   }
 });
 
-router.post("/rota-populate", requireRole(["admin", "manager"]), async (req, res) => {
-  const parsed = populateRotaSchema.safeParse(req.body);
+router.post("/rota-populate-pattern", requireRole(["admin", "manager"]), async (req, res) => {
+  const parsed = customPatternPopulateSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({ message: "Invalid populate rota payload", errors: parsed.error.flatten() });
+    return res
+      .status(400)
+      .json({ message: "Invalid custom pattern payload", errors: parsed.error.flatten() });
   }
 
-  const { teamNumber, startDate, cycleCount } = parsed.data;
+  const { teamNumber, startDate, cycleCount, patternWeeks, userId } = parsed.data;
   const days = cycleCount * 35;
-  const teamUsers = await query<{ id: string }>(
-    `SELECT id
-     FROM users
-     WHERE team_number = $1`,
-    [teamNumber],
-  );
-  if (!teamUsers.rowCount) {
-    return res.status(400).json({ message: `No assigned users found in Team ${teamNumber}` });
+
+  let targetUsers: { id: string }[];
+  let singleFullName: string | null = null;
+
+  if (userId) {
+    const one = await query<{ id: string; full_name: string; team_number: string | null }>(
+      `SELECT id, full_name, team_number FROM users WHERE id = $1`,
+      [userId],
+    );
+    if (!one.rowCount) {
+      return res.status(404).json({ message: "User not found" });
+    }
+    const row = one.rows[0];
+    const tn = row.team_number != null ? Number(row.team_number) : null;
+    if (tn !== teamNumber) {
+      return res.status(400).json({
+        message: `Selected person must be on Team ${teamNumber} (${tn == null ? "this user has no team" : `this user is on Team ${tn}`}).`,
+      });
+    }
+    targetUsers = [{ id: row.id }];
+    singleFullName = row.full_name;
+  } else {
+    const teamUsers = await query<{ id: string }>(
+      `SELECT id
+       FROM users
+       WHERE team_number = $1`,
+      [teamNumber],
+    );
+    if (!teamUsers.rowCount) {
+      return res.status(400).json({ message: `No assigned users found in Team ${teamNumber}` });
+    }
+    targetUsers = teamUsers.rows;
   }
 
   const client = await pool.connect();
   let insertsAttempted = 0;
   try {
     await client.query("BEGIN");
-    for (const user of teamUsers.rows) {
+    for (const user of targetUsers) {
       for (let dayOffset = 0; dayOffset < days; dayOffset += 1) {
-        const weekIndex = Math.floor(dayOffset / 7) % FIVE_WEEK_PATTERN.length;
+        const weekIndex = Math.floor(dayOffset / 7) % 5;
         const dayInWeek = dayOffset % 7;
-        const label = FIVE_WEEK_PATTERN[weekIndex][dayInWeek];
+        const label = patternWeeks[weekIndex][dayInWeek];
         const shiftDate = addDaysIso(startDate, dayOffset);
-
-        if (label === "rest_day" || label === "day" || label === "cover") {
-          const startTime = "08:00";
-          const endTime = "20:00";
-          const notes = label === "rest_day" ? "Rest Day" : label === "day" ? "Day" : "Cover";
-          await client.query(
-            `INSERT INTO shifts (user_id, shift_date, start_time, end_time, notes, created_by)
-             SELECT $1, $2, $3, $4, $5, $6
-             WHERE NOT EXISTS (
-               SELECT 1
-               FROM shifts
-               WHERE user_id = $1
-                 AND shift_date = $2::date
-                 AND start_time = $3::time
-                 AND end_time = $4::time
-             )`,
-            [user.id, shiftDate, startTime, endTime, notes, req.user?.id ?? null],
-          );
-          insertsAttempted += 1;
-          continue;
-        }
-
-        // Night: DB requires end_time > start_time (no true overnight in one row). Match manual night entry:
-        // 20:00–24:00 on start date, 00:00–08:00 on the next calendar day.
-        const nextCalDay = addDaysIso(shiftDate, 1);
-        const createdBy = req.user?.id ?? null;
-        await client.query(
-          `INSERT INTO shifts (user_id, shift_date, start_time, end_time, notes, created_by)
-           SELECT $1, $2, '20:00', '24:00', 'Nights', $3
-           WHERE NOT EXISTS (
-             SELECT 1
-             FROM shifts
-             WHERE user_id = $1
-               AND shift_date = $2::date
-               AND start_time = '20:00'::time
-               AND end_time = '24:00'::time
-           )`,
-          [user.id, shiftDate, createdBy],
-        );
-        insertsAttempted += 1;
-        await client.query(
-          `INSERT INTO shifts (user_id, shift_date, start_time, end_time, notes, created_by)
-           SELECT $1, $2, '00:00', '08:00', 'Nights', $3
-           WHERE NOT EXISTS (
-             SELECT 1
-             FROM shifts
-             WHERE user_id = $1
-               AND shift_date = $2::date
-               AND start_time = '00:00'::time
-               AND end_time = '08:00'::time
-               AND notes ILIKE '%Nights%'
-           )`,
-          [user.id, nextCalDay, createdBy],
-        );
-        insertsAttempted += 1;
+        insertsAttempted += await insertPatternLabelShift(client, user.id, shiftDate, label, req.user?.id ?? null);
       }
     }
     await client.query("COMMIT");
+    const message = userId
+      ? `Applied custom 5-week pattern to ${singleFullName} (Team ${teamNumber}) from ${startDate} for ${cycleCount} cycle(s).`
+      : `Applied custom 5-week pattern to Team ${teamNumber} from ${startDate} for ${cycleCount} cycle(s).`;
     return res.json({
-      message: `Populated Team ${teamNumber} rota from ${startDate} for ${cycleCount} cycle(s) (${days} days).`,
-      users: teamUsers.rowCount,
-      insertsAttempted,
-    });
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
-  }
-});
-
-router.post("/rota-populate-user", requireRole(["admin", "manager"]), async (req, res) => {
-  const parsed = populateUserRotaSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ message: "Invalid populate user rota payload", errors: parsed.error.flatten() });
-  }
-
-  const { userId, startDate, cycleCount } = parsed.data;
-  const days = cycleCount * 35;
-  const targetUser = await query<{ id: string; full_name: string; team_number: string | null }>(
-    `SELECT id, full_name, team_number
-     FROM users
-     WHERE id = $1`,
-    [userId],
-  );
-  if (!targetUser.rowCount) {
-    return res.status(404).json({ message: "User not found" });
-  }
-
-  const client = await pool.connect();
-  let insertsAttempted = 0;
-  try {
-    await client.query("BEGIN");
-    for (let dayOffset = 0; dayOffset < days; dayOffset += 1) {
-      const weekIndex = Math.floor(dayOffset / 7) % FIVE_WEEK_PATTERN.length;
-      const dayInWeek = dayOffset % 7;
-      const label = FIVE_WEEK_PATTERN[weekIndex][dayInWeek];
-      const shiftDate = addDaysIso(startDate, dayOffset);
-
-      if (label === "rest_day" || label === "day" || label === "cover") {
-        const startTime = "08:00";
-        const endTime = "20:00";
-        const notes = label === "rest_day" ? "Rest Day" : label === "day" ? "Day" : "Cover";
-        await client.query(
-          `INSERT INTO shifts (user_id, shift_date, start_time, end_time, notes, created_by)
-           SELECT $1, $2, $3, $4, $5, $6
-           WHERE NOT EXISTS (
-             SELECT 1
-             FROM shifts
-             WHERE user_id = $1
-               AND shift_date = $2::date
-               AND start_time = $3::time
-               AND end_time = $4::time
-           )`,
-          [userId, shiftDate, startTime, endTime, notes, req.user?.id ?? null],
-        );
-        insertsAttempted += 1;
-        continue;
-      }
-
-      const nextCalDay = addDaysIso(shiftDate, 1);
-      const createdBy = req.user?.id ?? null;
-      await client.query(
-        `INSERT INTO shifts (user_id, shift_date, start_time, end_time, notes, created_by)
-         SELECT $1, $2, '20:00', '24:00', 'Nights', $3
-         WHERE NOT EXISTS (
-           SELECT 1
-           FROM shifts
-           WHERE user_id = $1
-             AND shift_date = $2::date
-             AND start_time = '20:00'::time
-             AND end_time = '24:00'::time
-         )`,
-        [userId, shiftDate, createdBy],
-      );
-      insertsAttempted += 1;
-      await client.query(
-        `INSERT INTO shifts (user_id, shift_date, start_time, end_time, notes, created_by)
-         SELECT $1, $2, '00:00', '08:00', 'Nights', $3
-         WHERE NOT EXISTS (
-           SELECT 1
-           FROM shifts
-           WHERE user_id = $1
-             AND shift_date = $2::date
-             AND start_time = '00:00'::time
-             AND end_time = '08:00'::time
-             AND notes ILIKE '%Nights%'
-         )`,
-        [userId, nextCalDay, createdBy],
-      );
-      insertsAttempted += 1;
-    }
-    await client.query("COMMIT");
-    return res.json({
-      message: `Populated ${targetUser.rows[0].full_name} from ${startDate} for ${cycleCount} cycle(s) (${days} days).`,
-      userId,
+      message,
+      users: targetUsers.length,
       insertsAttempted,
     });
   } catch (err) {
@@ -1171,7 +1113,7 @@ router.post("/rota-delete-user-pattern", requireRole(["admin", "manager"]), asyn
        AND shift_date >= $2::date
        AND shift_date <= $3::date
        AND (
-         notes IN ('Rest Day', 'Day', 'Cover', 'Nights')
+         notes IN ('Rest Day', 'Day', 'Cover', 'Training', 'Nights')
          OR notes ILIKE '%Nights%'
        )
      RETURNING id`,

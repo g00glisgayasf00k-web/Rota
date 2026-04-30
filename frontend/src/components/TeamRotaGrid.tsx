@@ -218,6 +218,7 @@ type TeamRotaGridProps = {
   /** Supervisors/managers: one compact row of org-wide day/night line gaps (columns align with teams below). */
   showRotaLineGapsRow?: boolean;
   rotaLineGapsForWeek?: RotaLineGap[];
+  rotaLineOverstaffForWeek?: RotaLineOverstaff[];
 };
 
 export type RotaLineGap = {
@@ -226,6 +227,15 @@ export type RotaLineGap = {
   position_label: string;
   kind: "vacant" | "missing_shift" | "not_on_required_shift";
   duty: "day" | "night";
+};
+
+export type RotaLineOverstaff = {
+  date: string;
+  position_key: string;
+  position_label: string;
+  duty: "day" | "night";
+  assigned_count: number;
+  excess_count: number;
 };
 
 function rotaLineGapTitle(g: RotaLineGap): string {
@@ -242,6 +252,16 @@ function rotaLineGapTitle(g: RotaLineGap): string {
 function rotaLineGapText(g: RotaLineGap): string {
   const shift = g.duty === "night" ? "Night" : "Day";
   return `${shift} — ${g.position_label}`;
+}
+
+function rotaLineOverstaffTitle(o: RotaLineOverstaff): string {
+  const block = o.duty === "day" ? "Day" : "Night";
+  return `${block} — ${o.position_label}: ${o.assigned_count} assigned (${o.excess_count} extra)`;
+}
+
+function rotaLineOverstaffText(o: RotaLineOverstaff): string {
+  const shift = o.duty === "night" ? "Night" : "Day";
+  return `${shift} — ${o.position_label} (+${o.excess_count})`;
 }
 
 function userForSlot(users: RosterUser[], team: number, position: RosterUser["team_position"]): RosterUser | null {
@@ -315,6 +335,7 @@ export function TeamRotaGrid({
   onApproveOvertime,
   showRotaLineGapsRow = false,
   rotaLineGapsForWeek = [],
+  rotaLineOverstaffForWeek = [],
 }: TeamRotaGridProps) {
   const days = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
   const teams = teamFilter != null ? [teamFilter] : [1, 2, 3, 4, 5];
@@ -367,6 +388,50 @@ export function TeamRotaGrid({
                           {list.map((g) => (
                             <li key={`${g.date}-${g.duty}-${g.position_key}-${g.kind}`} title={rotaLineGapTitle(g)}>
                               {rotaLineGapText(g)}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </td>
+                  );
+                })}
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {showRotaLineGapsRow && (rotaLineOverstaffForWeek?.length ?? 0) > 0 && (
+        <div className="border-b-2 border-gray-900 bg-[#f3e8e8]">
+          <table className="w-full min-w-[720px] table-fixed border-collapse text-[10px] sm:text-xs">
+            <caption className="sr-only">Overstaffed day/night line roles for this week</caption>
+            <tbody>
+              <tr>
+                <th
+                  scope="row"
+                  colSpan={2}
+                  className="border-2 border-gray-900 bg-[#ead7d7] px-2 py-1.5 text-left font-semibold text-gray-900 align-top w-[220px] max-w-[28%]"
+                >
+                  Overstaffed
+                </th>
+                {days.map((d) => {
+                  const ymd = toLocalISODate(d);
+                  const list = (rotaLineOverstaffForWeek ?? []).filter((o) => o.date === ymd);
+                  return (
+                    <td
+                      key={`ov-${ymd}`}
+                      className="border-2 border-gray-900 bg-[#f9efef] px-1 py-1.5 align-top text-[9px] sm:text-[10px] leading-tight min-w-0 [overflow-wrap:anywhere]"
+                    >
+                      {list.length === 0 ? (
+                        <span className="text-gray-500">—</span>
+                      ) : (
+                        <ul className="m-0 list-none space-y-0.5 pl-0 text-gray-900">
+                          {list.map((o) => (
+                            <li
+                              key={`${o.date}-${o.duty}-${o.position_key}-${o.assigned_count}`}
+                              title={rotaLineOverstaffTitle(o)}
+                            >
+                              {rotaLineOverstaffText(o)}
                             </li>
                           ))}
                         </ul>
