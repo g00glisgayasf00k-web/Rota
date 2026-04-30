@@ -13,7 +13,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 type Role = "admin" | "manager" | "employee";
 
 type TeamPosition = "supervisor" | "operator" | "member_1" | "member_2";
-type QuickShiftType = "day" | "night" | "training" | "rest_day";
+type QuickShiftType = "day" | "night" | "training" | "rest_day" | "cover";
 
 type AuthUser = {
   id: string;
@@ -316,7 +316,7 @@ export default function Home() {
     }
   });
 
-  const [adminSubTab, setAdminSubTab] = useState<AdminSubTab>("holidays");
+  const [adminSubTab, setAdminSubTab] = useState<AdminSubTab>("users");
 
   const [authForm, setAuthForm] = useState({
     email: "",
@@ -401,11 +401,8 @@ export default function Home() {
     }
   }, [auth, canEditShiftsInGrid]);
 
-  const canAssignRosterNames = useMemo(() => {
-    if (!auth) return false;
-    if (auth.user.role_name === "admin" || auth.user.role_name === "manager") return true;
-    return auth.user.role_name === "employee" && auth.user.team_position === "supervisor";
-  }, [auth]);
+  // Roster seat assignment is managed only in Admin -> Users, never from the rota grid.
+  const canAssignRosterNames = false;
 
   const rosterEditableTeams = useMemo((): "all" | number[] => {
     if (!auth || !canAssignRosterNames) return [];
@@ -488,6 +485,11 @@ export default function Home() {
   >({});
   const [adminEditingUserId, setAdminEditingUserId] = useState<string | null>(null);
   const [adminEditForm, setAdminEditForm] = useState({ fullName: "", email: "", phone: "" });
+  const [adminRepopulateTargetId, setAdminRepopulateTargetId] = useState<string | null>(null);
+  const [adminRepopulateConfirmed, setAdminRepopulateConfirmed] = useState(false);
+  const [adminRepopulateDrafts, setAdminRepopulateDrafts] = useState<
+    Record<string, { startDate: string; cycleCount: number; teamNumber: number }>
+  >({});
   const [holidayRequests, setHolidayRequests] = useState<HolidayRequest[]>([]);
   const [teamHolidayRequests, setTeamHolidayRequests] = useState<TeamHolidayRequest[]>([]);
   const [holidayForm, setHolidayForm] = useState(() => {
@@ -641,7 +643,12 @@ export default function Home() {
 
   const quickAddExpectedPattern = useMemo<"day" | "night" | "rest_day" | null>(() => {
     if (!quickAdd) return null;
-    if (quickForm.shiftType !== "day" && quickForm.shiftType !== "night" && quickForm.shiftType !== "rest_day")
+    if (
+      quickForm.shiftType !== "day" &&
+      quickForm.shiftType !== "night" &&
+      quickForm.shiftType !== "rest_day" &&
+      quickForm.shiftType !== "cover"
+    )
       return null;
     const target = users.find((u) => u.id === quickAdd.userId);
     if (!target?.team_number) return null;
@@ -671,13 +678,13 @@ export default function Home() {
     const startTime =
       quickForm.shiftType === "night"
         ? "20:00"
-        : quickForm.shiftType === "day" || quickForm.shiftType === "rest_day"
+        : quickForm.shiftType === "day" || quickForm.shiftType === "rest_day" || quickForm.shiftType === "cover"
           ? "08:00"
           : quickForm.startTime;
     const endTime =
       quickForm.shiftType === "night"
         ? "08:00"
-        : quickForm.shiftType === "day" || quickForm.shiftType === "rest_day"
+        : quickForm.shiftType === "day" || quickForm.shiftType === "rest_day" || quickForm.shiftType === "cover"
           ? "20:00"
           : quickForm.endTime;
     return { startTime, endTime };
@@ -976,6 +983,8 @@ export default function Home() {
             ? "Day"
             : quickForm.shiftType === "rest_day"
               ? "Rest Day"
+              : quickForm.shiftType === "cover"
+                ? "Cover"
               : quickForm.notes || "Training";
       const extraTags = [quickForm.overtime ? "Overtime" : "", quickForm.onCall ? "On-call" : ""]
         .filter(Boolean)
@@ -1622,6 +1631,88 @@ export default function Home() {
     }
   }
 
+  async function repopulateUserFromUsersTab(target: AuthUser) {
+    if (!auth) return;
+    if (!adminRepopulateConfirmed) {
+      setError("Tick the confirmation box before repopulating this user's rota.");
+      return;
+    }
+    const draft = adminRepopulateDrafts[target.id] ?? {
+      startDate: toLocalISODate(new Date()),
+      cycleCount: 11,
+      teamNumber: target.team_number ?? 1,
+    };
+    setLoading(true);
+    setError("");
+    setSuccess("");
+    try {
+      const result = await apiRequest<{ message: string }>(
+        "/users/rota-populate-user",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            userId: target.id,
+            startDate: draft.startDate,
+            cycleCount: draft.cycleCount,
+            teamNumber: draft.teamNumber,
+          }),
+        },
+        auth.token,
+      );
+      const seededWeekStart = startOfWeekSunday(new Date(`${draft.startDate}T00:00:00`));
+      setWeekStart(seededWeekStart);
+      await loadData(auth.token, auth.user.role_name, seededWeekStart, canEditShiftsInGrid);
+      setSuccess(result.message);
+      setAdminRepopulateTargetId(null);
+      setAdminRepopulateConfirmed(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not repopulate user rota");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function deleteUserPatternFromUsersTab(target: AuthUser) {
+    if (!auth) return;
+    if (!adminRepopulateConfirmed) {
+      setError("Tick the confirmation box before deleting this user's shift pattern.");
+      return;
+    }
+    const draft = adminRepopulateDrafts[target.id] ?? {
+      startDate: toLocalISODate(new Date()),
+      cycleCount: 11,
+      teamNumber: target.team_number ?? 1,
+    };
+    setLoading(true);
+    setError("");
+    setSuccess("");
+    try {
+      const result = await apiRequest<{ message: string }>(
+        "/users/rota-delete-user-pattern",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            userId: target.id,
+            startDate: draft.startDate,
+            cycleCount: draft.cycleCount,
+            teamNumber: draft.teamNumber,
+          }),
+        },
+        auth.token,
+      );
+      const seededWeekStart = startOfWeekSunday(new Date(`${draft.startDate}T00:00:00`));
+      setWeekStart(seededWeekStart);
+      await loadData(auth.token, auth.user.role_name, seededWeekStart, canEditShiftsInGrid);
+      setSuccess(result.message);
+      setAdminRepopulateTargetId(null);
+      setAdminRepopulateConfirmed(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not delete user shift pattern");
+    } finally {
+      setLoading(false);
+    }
+  }
+
   function isTeamEmployee(u: AuthUser) {
     return u.role_name === "employee";
   }
@@ -1862,7 +1953,10 @@ export default function Home() {
               <button
                 type="button"
                 className={`rounded-md px-3 py-2 text-sm ${activeTab === "admin" ? "bg-slate-600 text-white" : "bg-slate-800 hover:bg-slate-700"}`}
-                onClick={() => setActiveTab("admin")}
+                onClick={() => {
+                  setActiveTab("admin");
+                  setAdminSubTab("users");
+                }}
               >
                 Admin
               </button>
@@ -2337,6 +2431,11 @@ export default function Home() {
                               {group.users.map((u) => {
                                 const draft = assignDraftForUser(u);
                                 const editing = adminEditingUserId === u.id;
+                                const repopulateDraft = adminRepopulateDrafts[u.id] ?? {
+                                  startDate: toLocalISODate(new Date()),
+                                  cycleCount: 11,
+                                  teamNumber: u.team_number ?? 1,
+                                };
                                 return (
                                   <tr key={u.id} className="border-b border-slate-800/80 last:border-0">
                                     <td className="px-3 py-2 text-slate-200">
@@ -2451,6 +2550,27 @@ export default function Home() {
                                         </div>
                                       ) : canEditUser(u) || canDeleteUser(u) ? (
                                         <div className="flex items-center justify-end gap-1">
+                                          {u.role_name === "employee" && (
+                                            <button
+                                              type="button"
+                                              className="rounded bg-sky-800/60 px-2 py-1 text-xs text-sky-100 hover:bg-sky-700/70 disabled:opacity-50"
+                                              disabled={loading}
+                                              onClick={() => {
+                                                setAdminRepopulateTargetId(u.id);
+                                                setAdminRepopulateConfirmed(false);
+                                                setAdminRepopulateDrafts((prev) => ({
+                                                  ...prev,
+                                                  [u.id]: prev[u.id] ?? {
+                                                    startDate: toLocalISODate(new Date()),
+                                                    cycleCount: 11,
+                                                    teamNumber: u.team_number ?? 1,
+                                                  },
+                                                }));
+                                              }}
+                                            >
+                                              Repopulate
+                                            </button>
+                                          )}
                                           {canEditUser(u) && (
                                             <button
                                               type="button"
@@ -2474,6 +2594,101 @@ export default function Home() {
                                         </div>
                                       ) : (
                                         <span className="text-slate-600">—</span>
+                                      )}
+                                      {adminRepopulateTargetId === u.id && (
+                                        <div className="mt-2 rounded border border-slate-700 bg-slate-950/70 p-2 text-left">
+                                          <div className="mb-2 grid gap-2 sm:grid-cols-3">
+                                            <label className="text-xs text-slate-300">
+                                              Start date
+                                              <PickerField
+                                                className="mt-1 w-full rounded bg-slate-800 px-2 py-1 text-xs"
+                                                type="date"
+                                                value={repopulateDraft.startDate}
+                                                onChange={(event) =>
+                                                  setAdminRepopulateDrafts((prev) => ({
+                                                    ...prev,
+                                                    [u.id]: { ...repopulateDraft, startDate: event.target.value },
+                                                  }))
+                                                }
+                                              />
+                                            </label>
+                                            <label className="text-xs text-slate-300">
+                                              Team rota
+                                              <select
+                                                className="mt-1 w-full rounded bg-slate-800 px-2 py-1 text-xs min-h-8"
+                                                value={repopulateDraft.teamNumber}
+                                                onChange={(event) =>
+                                                  setAdminRepopulateDrafts((prev) => ({
+                                                    ...prev,
+                                                    [u.id]: { ...repopulateDraft, teamNumber: Number(event.target.value) },
+                                                  }))
+                                                }
+                                              >
+                                                {[1, 2, 3, 4, 5].map((n) => (
+                                                  <option key={n} value={n}>
+                                                    Team {n}
+                                                  </option>
+                                                ))}
+                                              </select>
+                                            </label>
+                                            <label className="text-xs text-slate-300">
+                                              5-week cycles
+                                              <input
+                                                className="mt-1 w-full rounded bg-slate-800 px-2 py-1 text-xs"
+                                                type="number"
+                                                min={1}
+                                                max={30}
+                                                value={repopulateDraft.cycleCount}
+                                                onChange={(event) =>
+                                                  setAdminRepopulateDrafts((prev) => ({
+                                                    ...prev,
+                                                    [u.id]: {
+                                                      ...repopulateDraft,
+                                                      cycleCount: Number(event.target.value) || 11,
+                                                    },
+                                                  }))
+                                                }
+                                              />
+                                            </label>
+                                          </div>
+                                          <label className="flex items-center gap-2 text-xs text-slate-300">
+                                            <input
+                                              type="checkbox"
+                                              checked={adminRepopulateConfirmed}
+                                              onChange={(event) => setAdminRepopulateConfirmed(event.target.checked)}
+                                            />
+                                            I confirm repopulating this user&apos;s rota.
+                                          </label>
+                                          <div className="mt-2 flex items-center gap-1 justify-end">
+                                            <button
+                                              type="button"
+                                              className="rounded bg-blue-700 px-2 py-1 text-xs hover:bg-blue-600 disabled:opacity-50"
+                                              disabled={loading || !adminRepopulateConfirmed}
+                                              onClick={() => void repopulateUserFromUsersTab(u)}
+                                            >
+                                              Confirm
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="rounded bg-rose-800 px-2 py-1 text-xs hover:bg-rose-700 disabled:opacity-50"
+                                              disabled={loading || !adminRepopulateConfirmed}
+                                              onClick={() => void deleteUserPatternFromUsersTab(u)}
+                                            >
+                                              Delete pattern
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="rounded bg-slate-700 px-2 py-1 text-xs hover:bg-slate-600 disabled:opacity-50"
+                                              disabled={loading}
+                                              onClick={() => {
+                                                setAdminRepopulateTargetId(null);
+                                                setAdminRepopulateConfirmed(false);
+                                              }}
+                                            >
+                                              Cancel
+                                            </button>
+                                          </div>
+                                        </div>
                                       )}
                                     </td>
                                   </tr>
@@ -2857,8 +3072,8 @@ export default function Home() {
           <section className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-3">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
             <h2 className="font-semibold">
-              {canEditShiftsInGrid || canAssignRosterNames
-                ? "Weekly rota — click a Name to assign a role, click empty space in a day cell to add a shift, or drag a shift to another day"
+              {canEditShiftsInGrid
+                ? "Weekly rota — click empty space in a day cell to add a shift, or drag a shift to another day"
                 : "Weekly rota (view only)"}
             </h2>
             {auth.user.team_number != null && (
@@ -3144,6 +3359,7 @@ export default function Home() {
                     <option value="day">Day</option>
                     <option value="night">Nights</option>
                     <option value="rest_day">Rest Day</option>
+                    <option value="cover">Cover</option>
                     <option value="training">Training</option>
                   </select>
                 </label>
@@ -3177,6 +3393,8 @@ export default function Home() {
                       ? "Day shift: 08:00-20:00"
                       : quickForm.shiftType === "night"
                         ? "Night shift: 20:00-08:00"
+                        : quickForm.shiftType === "cover"
+                          ? "Cover shift: 08:00-20:00"
                         : "Rest Day shift: 08:00-20:00"}
                   </p>
                 )}
@@ -3189,7 +3407,10 @@ export default function Home() {
                     onChange={(e) => setQuickForm((f) => ({ ...f, notes: e.target.value }))}
                   />
                 </label>
-                {(quickForm.shiftType === "day" || quickForm.shiftType === "night" || quickForm.shiftType === "rest_day") && (
+                {(quickForm.shiftType === "day" ||
+                  quickForm.shiftType === "night" ||
+                  quickForm.shiftType === "rest_day" ||
+                  quickForm.shiftType === "cover") && (
                   <div className="space-y-2">
                     {quickAddPatternMismatch && (
                       <div className="rounded-md border border-amber-700/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
@@ -3206,7 +3427,10 @@ export default function Home() {
                     </p>
                   </div>
                 )}
-                {(quickForm.shiftType === "day" || quickForm.shiftType === "night" || quickForm.shiftType === "rest_day") && (
+                {(quickForm.shiftType === "day" ||
+                  quickForm.shiftType === "night" ||
+                  quickForm.shiftType === "rest_day" ||
+                  quickForm.shiftType === "cover") && (
                   <div className="flex flex-wrap gap-x-6 gap-y-2 pt-1 border-t border-slate-700/80">
                     <label className="inline-flex items-center gap-2 text-sm text-slate-200">
                       <input

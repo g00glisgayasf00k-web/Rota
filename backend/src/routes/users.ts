@@ -61,6 +61,7 @@ const populateUserRotaSchema = z.object({
   userId: z.string().uuid(),
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   cycleCount: z.number().int().min(1).max(30).default(11),
+  teamNumber: z.number().int().min(1).max(5).optional(),
 });
 
 type ShiftLabel = "rest_day" | "day" | "night" | "cover";
@@ -1144,6 +1145,46 @@ router.post("/rota-populate-user", requireRole(["admin", "manager"]), async (req
   } finally {
     client.release();
   }
+});
+
+router.post("/rota-delete-user-pattern", requireRole(["admin", "manager"]), async (req, res) => {
+  const parsed = populateUserRotaSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: "Invalid delete user pattern payload", errors: parsed.error.flatten() });
+  }
+  const { userId, startDate, cycleCount } = parsed.data;
+  const endDate = addDaysIso(startDate, cycleCount * 35 - 1);
+
+  const targetUser = await query<{ id: string; full_name: string }>(
+    `SELECT id, full_name
+     FROM users
+     WHERE id = $1`,
+    [userId],
+  );
+  if (!targetUser.rowCount) {
+    return res.status(404).json({ message: "User not found" });
+  }
+
+  const removed = await query<{ id: string }>(
+    `DELETE FROM shifts
+     WHERE user_id = $1
+       AND shift_date >= $2::date
+       AND shift_date <= $3::date
+       AND (
+         notes IN ('Rest Day', 'Day', 'Cover', 'Nights')
+         OR notes ILIKE '%Nights%'
+       )
+     RETURNING id`,
+    [userId, startDate, endDate],
+  );
+
+  return res.json({
+    message: `Deleted ${removed.rowCount ?? 0} pattern shift(s) for ${targetUser.rows[0].full_name} (${startDate} to ${endDate}).`,
+    deleted: removed.rowCount ?? 0,
+    userId,
+    startDate,
+    endDate,
+  });
 });
 
 async function fetchAllRosterUsers() {
