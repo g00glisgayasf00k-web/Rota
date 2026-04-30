@@ -824,12 +824,14 @@ export default function Home() {
           setTeamHolidayRequests([]);
         }
         if (mgr) {
-          const [emailQueue, dir] = await Promise.all([
-            apiRequest<TeamEmailChangeRequest[]>("/users/email-change-requests", {}, auth.token),
-            apiRequest<AuthUser[]>("/users", {}, auth.token),
-          ]);
-          setTeamEmailChangeRequests(emailQueue);
+          const dir = await apiRequest<AuthUser[]>("/users", {}, auth.token);
           setAdminDirectoryUsers(dir.map(normalizeAuthUser));
+          try {
+            const emailQueue = await apiRequest<TeamEmailChangeRequest[]>("/users/email-change-requests", {}, auth.token);
+            setTeamEmailChangeRequests(emailQueue);
+          } catch {
+            setTeamEmailChangeRequests([]);
+          }
         } else if (sup) {
           setTeamEmailChangeRequests([]);
           const dir = await apiRequest<AuthUser[]>("/users/my-team", {}, auth.token);
