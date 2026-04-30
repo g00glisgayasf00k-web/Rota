@@ -877,6 +877,9 @@ router.post("/roster-create", async (req, res) => {
   if (isEditorSupervisor && Number(ed.team_number) !== teamNumber) {
     return res.status(403).json({ message: "You can only create users on your team" });
   }
+  if (isEditorSupervisor && rosterRole === "supervisor") {
+    return res.status(403).json({ message: "Only the manager can create supervisors" });
+  }
 
   let teamPosition: "supervisor" | "operator" | "member_1" | "member_2";
   if (rosterRole === "supervisor" || rosterRole === "operator") {
@@ -1226,6 +1229,12 @@ const roleSchema = z.object({
   role: z.enum(["admin", "manager", "employee"]),
 });
 
+const userEditSchema = z.object({
+  fullName: z.string().trim().min(2).max(120).optional(),
+  email: z.string().trim().email().optional(),
+  phone: z.string().trim().max(40).optional(),
+});
+
 const rosterSchema = z
   .object({
     teamNumber: z.union([z.number().int().min(1).max(5), z.null()]),
@@ -1362,7 +1371,160 @@ router.patch("/:id/role", requireRole(["admin"]), async (req, res) => {
   return res.json({ message: "Role updated" });
 });
 
-router.delete("/:id", requireRole(["admin"]), async (req, res) => {
+router.patch("/:id", async (req, res) => {
+  const actorId = req.user?.id;
+  if (!actorId) return res.status(401).json({ message: "Unauthorized" });
+
+  const parsed = userEditSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: "Invalid payload", errors: parsed.error.flatten() });
+  }
+  if (
+    parsed.data.fullName === undefined &&
+    parsed.data.email === undefined &&
+    parsed.data.phone === undefined
+  ) {
+    return res.status(400).json({ message: "Nothing to update" });
+  }
+
+  const actorResult = await query<{
+    role_name: string;
+    team_number: string | null;
+    team_position: string | null;
+  }>(
+    `SELECT r.name AS role_name, u.team_number, u.team_position
+     FROM users u
+     JOIN roles r ON r.id = u.role_id
+     WHERE u.id = $1`,
+    [actorId],
+  );
+  const targetResult = await query<{
+    role_name: string;
+    team_number: string | null;
+    team_position: string | null;
+  }>(
+    `SELECT r.name AS role_name, u.team_number, u.team_position
+     FROM users u
+     JOIN roles r ON r.id = u.role_id
+     WHERE u.id = $1`,
+    [req.params.id],
+  );
+  if (!targetResult.rowCount) return res.status(404).json({ message: "User not found" });
+  const actor = actorResult.rows[0];
+  const target = targetResult.rows[0];
+  if (!actor || !target) return res.status(403).json({ message: "Forbidden" });
+
+  const isManager = actor.role_name === "admin" || actor.role_name === "manager";
+  const isSupervisor =
+    actor.role_name === "employee" && actor.team_position === "supervisor" && actor.team_number != null;
+
+  if (isManager) {
+    if (target.role_name === "admin" || target.role_name === "manager") {
+      return res.status(403).json({ message: "Managers cannot edit other managers" });
+    }
+  } else if (isSupervisor) {
+    const actorTeam = Number(actor.team_number);
+    const targetTeam = target.team_number != null ? Number(target.team_number) : null;
+    const editableTeamRole =
+      target.role_name === "employee" &&
+      (target.team_position === "operator" ||
+        target.team_position === "member_1" ||
+        target.team_position === "member_2");
+    if (!editableTeamRole || targetTeam !== actorTeam) {
+      return res.status(403).json({
+        message: "Supervisors can only edit operators or team members on their own team",
+      });
+    }
+  } else {
+    return res.status(403).json({ message: "Forbidden" });
+  }
+
+  const email = parsed.data.email?.toLowerCase();
+  if (email) {
+    const duplicate = await query<{ id: string }>(
+      "SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND id != $2",
+      [email, req.params.id],
+    );
+    if (duplicate.rowCount) {
+      return res.status(409).json({ message: "Email already in use" });
+    }
+  }
+
+  await query(
+    `UPDATE users
+     SET full_name = COALESCE($1, full_name),
+         email = COALESCE($2, email),
+         phone = COALESCE($3, phone)
+     WHERE id = $4`,
+    [parsed.data.fullName ?? null, email ?? null, parsed.data.phone ?? null, req.params.id],
+  );
+  return res.json({ message: "User updated" });
+});
+
+router.delete("/:id", async (req, res) => {
+  const actorId = req.user?.id;
+  if (!actorId) return res.status(401).json({ message: "Unauthorized" });
+  if (actorId === req.params.id) {
+    return res.status(400).json({ message: "You cannot delete your own account" });
+  }
+
+  const actorResult = await query<{
+    role_name: string;
+    team_number: string | null;
+    team_position: string | null;
+  }>(
+    `SELECT r.name AS role_name, u.team_number, u.team_position
+     FROM users u
+     JOIN roles r ON r.id = u.role_id
+     WHERE u.id = $1`,
+    [actorId],
+  );
+  const targetResult = await query<{
+    role_name: string;
+    team_number: string | null;
+    team_position: string | null;
+  }>(
+    `SELECT r.name AS role_name, u.team_number, u.team_position
+     FROM users u
+     JOIN roles r ON r.id = u.role_id
+     WHERE u.id = $1`,
+    [req.params.id],
+  );
+  if (!targetResult.rowCount) {
+    return res.status(404).json({ message: "User not found" });
+  }
+  const actor = actorResult.rows[0];
+  const target = targetResult.rows[0];
+  if (!actor || !target) {
+    return res.status(403).json({ message: "Forbidden" });
+  }
+
+  const isManager = actor.role_name === "admin" || actor.role_name === "manager";
+  const isSupervisor =
+    actor.role_name === "employee" && actor.team_position === "supervisor" && actor.team_number != null;
+
+  if (isManager) {
+    // Manager is the highest level and controls supervisor accounts.
+    if (target.role_name === "admin" || target.role_name === "manager") {
+      return res.status(403).json({ message: "Managers cannot delete other managers" });
+    }
+  } else if (isSupervisor) {
+    const actorTeam = Number(actor.team_number);
+    const targetTeam = target.team_number != null ? Number(target.team_number) : null;
+    const deletableTeamRole =
+      target.role_name === "employee" &&
+      (target.team_position === "operator" ||
+        target.team_position === "member_1" ||
+        target.team_position === "member_2");
+    if (!deletableTeamRole || targetTeam !== actorTeam) {
+      return res.status(403).json({
+        message: "Supervisors can only delete operators or team members on their own team",
+      });
+    }
+  } else {
+    return res.status(403).json({ message: "Forbidden" });
+  }
+
   await query("DELETE FROM users WHERE id = $1", [req.params.id]);
   return res.json({ message: "User removed" });
 });

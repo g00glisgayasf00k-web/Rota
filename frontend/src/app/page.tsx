@@ -299,7 +299,6 @@ async function postOrPutShiftWithOverstaffConfirm(
 
 export default function Home() {
   const [activeTab, setActiveTab] = useState<"rota" | "profile" | "admin">("rota");
-  const [mode, setMode] = useState<"login" | "register">("login");
   const [auth, setAuth] = useState<AppState | null>(null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
@@ -320,10 +319,8 @@ export default function Home() {
   const [adminSubTab, setAdminSubTab] = useState<AdminSubTab>("holidays");
 
   const [authForm, setAuthForm] = useState({
-    fullName: "",
     email: "",
     password: "",
-    role: "employee" as Role,
   });
 
   const isManager = auth?.user.role_name === "admin" || auth?.user.role_name === "manager";
@@ -341,9 +338,9 @@ export default function Home() {
 
   const adminSubTabs = useMemo((): { id: AdminSubTab; label: string }[] => {
     const core: { id: AdminSubTab; label: string }[] = [
+      { id: "users", label: "Users" },
       { id: "holidays", label: "Holiday requests" },
       { id: "overtime", label: "Overtime" },
-      { id: "users", label: "Users" },
     ];
     if (isManager) {
       return [
@@ -478,6 +475,19 @@ export default function Home() {
   const [emailChangeMessage, setEmailChangeMessage] = useState("");
   const [teamEmailChangeRequests, setTeamEmailChangeRequests] = useState<TeamEmailChangeRequest[]>([]);
   const [adminDirectoryUsers, setAdminDirectoryUsers] = useState<AuthUser[]>([]);
+  const [adminCreateForm, setAdminCreateForm] = useState({
+    fullName: "",
+    email: "",
+    password: "",
+    phone: "",
+    teamNumber: 1,
+    rosterRole: "team_member" as "supervisor" | "operator" | "team_member",
+  });
+  const [adminAssignDrafts, setAdminAssignDrafts] = useState<
+    Record<string, { teamNumber: "" | "1" | "2" | "3" | "4" | "5"; teamPosition: "" | TeamPosition }>
+  >({});
+  const [adminEditingUserId, setAdminEditingUserId] = useState<string | null>(null);
+  const [adminEditForm, setAdminEditForm] = useState({ fullName: "", email: "", phone: "" });
   const [holidayRequests, setHolidayRequests] = useState<HolidayRequest[]>([]);
   const [teamHolidayRequests, setTeamHolidayRequests] = useState<TeamHolidayRequest[]>([]);
   const [holidayForm, setHolidayForm] = useState(() => {
@@ -684,6 +694,23 @@ export default function Home() {
       }
     }
   }, []);
+
+  useEffect(() => {
+    if (!auth) return;
+    try {
+      const storedScope = localStorage.getItem("rota_team_view_scope");
+      if (storedScope !== null) return;
+      if (auth.user.team_number != null) {
+        setRotaViewScope("myTeam");
+        localStorage.setItem("rota_team_view_scope", "my");
+        return;
+      }
+      setRotaViewScope("all");
+      localStorage.setItem("rota_team_view_scope", "all");
+    } catch {
+      // Ignore localStorage access issues (privacy mode, etc.)
+    }
+  }, [auth]);
 
   const handleUnauthorized = useCallback(() => {
     localStorage.removeItem("rota_auth");
@@ -910,19 +937,14 @@ export default function Home() {
     setSuccess("");
 
     try {
-      const endpoint = mode === "login" ? "/auth/login" : "/auth/register";
-      const body =
-        mode === "login"
-          ? { email: authForm.email, password: authForm.password }
-          : authForm;
       const raw = await apiRequest<{
         user: AuthUser;
         token: string;
         unread_holiday_outcome_count?: number;
         unread_holiday_outcomes?: UnreadHolidayOutcome[];
-      }>(endpoint, {
+      }>("/auth/login", {
         method: "POST",
-        body: JSON.stringify(body),
+        body: JSON.stringify({ email: authForm.email, password: authForm.password }),
       });
       const normalized: AuthUser = normalizeAuthUser(raw.user);
       setAuth({ user: normalized, token: raw.token });
@@ -1479,6 +1501,196 @@ export default function Home() {
     }
   }
 
+  function canDeleteUser(target: AuthUser): boolean {
+    if (!auth) return false;
+    if (target.id === auth.user.id) return false;
+    if (isManager) {
+      return target.role_name !== "admin" && target.role_name !== "manager";
+    }
+    if (!isSupervisor) return false;
+    if (target.role_name !== "employee") return false;
+    if (target.team_number !== auth.user.team_number) return false;
+    return target.team_position === "operator" || target.team_position === "member_1" || target.team_position === "member_2";
+  }
+
+  function canEditUser(target: AuthUser): boolean {
+    return canDeleteUser(target);
+  }
+
+  async function deleteUser(target: AuthUser) {
+    if (!auth) return;
+    if (!window.confirm(`Delete user ${target.full_name}? This cannot be undone.`)) return;
+    setLoading(true);
+    setError("");
+    setSuccess("");
+    try {
+      await apiRequest(`/users/${target.id}`, { method: "DELETE" }, auth.token);
+      const [directory, roster] = await Promise.all([
+        isManager ? apiRequest<AuthUser[]>("/users", {}, auth.token) : apiRequest<AuthUser[]>("/users/my-team", {}, auth.token),
+        apiRequest<AuthUser[]>("/users/rota-view", {}, auth.token),
+      ]);
+      setAdminDirectoryUsers(directory.map(normalizeAuthUser));
+      setUsers(roster.map(normalizeAuthUser));
+      setSuccess("User removed");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not delete user");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function startEditUser(target: AuthUser) {
+    setAdminEditingUserId(target.id);
+    setAdminEditForm({
+      fullName: target.full_name,
+      email: target.email,
+      phone: target.phone ?? "",
+    });
+  }
+
+  function cancelEditUser() {
+    setAdminEditingUserId(null);
+    setAdminEditForm({ fullName: "", email: "", phone: "" });
+  }
+
+  async function saveEditedUser(target: AuthUser) {
+    if (!auth) return;
+    setLoading(true);
+    setError("");
+    setSuccess("");
+    try {
+      await apiRequest(
+        `/users/${target.id}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            fullName: adminEditForm.fullName,
+            email: adminEditForm.email,
+            phone: adminEditForm.phone,
+          }),
+        },
+        auth.token,
+      );
+      const [directory, roster] = await Promise.all([
+        isManager ? apiRequest<AuthUser[]>("/users", {}, auth.token) : apiRequest<AuthUser[]>("/users/my-team", {}, auth.token),
+        apiRequest<AuthUser[]>("/users/rota-view", {}, auth.token),
+      ]);
+      setAdminDirectoryUsers(directory.map(normalizeAuthUser));
+      setUsers(roster.map(normalizeAuthUser));
+      setSuccess("User details updated");
+      cancelEditUser();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update user");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function isTeamEmployee(u: AuthUser) {
+    return u.role_name === "employee";
+  }
+
+  function assignDraftForUser(u: AuthUser) {
+    const existing = adminAssignDrafts[u.id];
+    if (existing) return existing;
+    return {
+      teamNumber:
+        u.team_number == null ? "" : (String(u.team_number) as "1" | "2" | "3" | "4" | "5"),
+      teamPosition: (u.team_position ?? "") as "" | TeamPosition,
+    };
+  }
+
+  function updateAssignDraft(userId: string, patch: Partial<{ teamNumber: "" | "1" | "2" | "3" | "4" | "5"; teamPosition: "" | TeamPosition }>) {
+    setAdminAssignDrafts((prev) => ({
+      ...prev,
+      [userId]: {
+        ...(prev[userId] ?? { teamNumber: "", teamPosition: "" }),
+        ...patch,
+      },
+    }));
+  }
+
+  async function saveAdminAssignment(u: AuthUser) {
+    if (!auth) return;
+    const draft = assignDraftForUser(u);
+    const hasTeam = draft.teamNumber !== "";
+    const hasPosition = draft.teamPosition !== "";
+    if (hasTeam !== hasPosition) {
+      setError("Team and seat must both be set (or both cleared).");
+      return;
+    }
+    setLoading(true);
+    setError("");
+    try {
+      await apiRequest(
+        `/users/${u.id}/roster`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            teamNumber: hasTeam ? Number(draft.teamNumber) : null,
+            teamPosition: hasPosition ? draft.teamPosition : null,
+          }),
+        },
+        auth.token,
+      );
+      const [directory, roster] = await Promise.all([
+        isManager ? apiRequest<AuthUser[]>("/users", {}, auth.token) : apiRequest<AuthUser[]>("/users/my-team", {}, auth.token),
+        apiRequest<AuthUser[]>("/users/rota-view", {}, auth.token),
+      ]);
+      setAdminDirectoryUsers(directory.map(normalizeAuthUser));
+      setUsers(roster.map(normalizeAuthUser));
+      setSuccess("User assignment updated");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update assignment");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function createUserFromAdminUsers(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!auth) return;
+    setLoading(true);
+    setError("");
+    setSuccess("");
+    try {
+      await apiRequest(
+        "/users/roster-create",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            fullName: adminCreateForm.fullName,
+            email: adminCreateForm.email,
+            password: adminCreateForm.password,
+            phone: adminCreateForm.phone,
+            teamNumber: adminCreateForm.teamNumber,
+            rosterRole: adminCreateForm.rosterRole,
+          }),
+        },
+        auth.token,
+      );
+      const [directory, roster] = await Promise.all([
+        isManager ? apiRequest<AuthUser[]>("/users", {}, auth.token) : apiRequest<AuthUser[]>("/users/my-team", {}, auth.token),
+        apiRequest<AuthUser[]>("/users/rota-view", {}, auth.token),
+      ]);
+      setAdminDirectoryUsers(directory.map(normalizeAuthUser));
+      setUsers(roster.map(normalizeAuthUser));
+      setAdminCreateForm({
+        fullName: "",
+        email: "",
+        password: "",
+        phone: "",
+        teamNumber: auth.user.team_number ?? 1,
+        rosterRole: "team_member",
+      });
+      setSuccess("User created");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not create user");
+    } finally {
+      setLoading(false);
+    }
+  }
+
   function logout() {
     setAuth(null);
     setUsers([]);
@@ -1509,15 +1721,6 @@ export default function Home() {
           <h1 className="text-2xl font-bold">DB Cargo Rota</h1>
           <p className="text-sm text-slate-300">Secure login for managers and employees.</p>
           <form onSubmit={handleAuthSubmit} className="space-y-3">
-            {mode === "register" && (
-              <input
-                className="w-full rounded-md bg-slate-800 px-3 py-2"
-                placeholder="Full name"
-                value={authForm.fullName}
-                onChange={(event) => setAuthForm({ ...authForm, fullName: event.target.value })}
-                required
-              />
-            )}
             <input
               className="w-full rounded-md bg-slate-800 px-3 py-2"
               placeholder="Email"
@@ -1534,29 +1737,11 @@ export default function Home() {
               onChange={(event) => setAuthForm({ ...authForm, password: event.target.value })}
               required
             />
-            {mode === "register" && (
-              <label className="block cursor-pointer">
-                <span className="text-xs text-slate-500 mb-1 block">Role</span>
-                <select
-                  className="w-full min-h-10 rounded-md bg-slate-800 px-3 py-2"
-                  value={authForm.role}
-                  onChange={(event) => setAuthForm({ ...authForm, role: event.target.value as Role })}
-                >
-                  <option value="employee">Employee</option>
-                  <option value="manager">Manager</option>
-                </select>
-              </label>
-            )}
             <button className="w-full rounded-md bg-blue-600 py-2 font-semibold hover:bg-blue-500" disabled={loading}>
-              {loading ? "Please wait..." : mode === "login" ? "Login" : "Register"}
+              {loading ? "Please wait..." : "Login"}
             </button>
           </form>
-          <button
-            className="text-sm text-blue-300 hover:text-blue-200"
-            onClick={() => setMode(mode === "login" ? "register" : "login")}
-          >
-            {mode === "login" ? "Need an account? Register" : "Already have an account? Login"}
-          </button>
+          <p className="text-xs text-slate-400">Accounts are created by a manager or supervisor.</p>
           {error && <p className="text-sm text-red-400">{error}</p>}
         </section>
       </main>
@@ -2004,39 +2189,267 @@ export default function Home() {
                 <h3 className="text-sm font-medium text-slate-200">
                   {isManager ? "People (all teams)" : `Team ${auth.user.team_number ?? "—"} people`}
                 </h3>
-                {adminDirectoryUsers.length === 0 ? (
-                  <p className="text-sm text-slate-400">No people to list.</p>
-                ) : (
-                  <div className="overflow-x-auto rounded-md border border-slate-800">
-                    <table className="w-full text-sm text-left min-w-[32rem]">
-                      <thead>
-                        <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400 text-xs">
-                          <th className="px-3 py-2 font-medium">Name</th>
-                          <th className="px-3 py-2 font-medium">Email</th>
-                          <th className="px-3 py-2 font-medium">Team</th>
-                          <th className="px-3 py-2 font-medium">Role / seat</th>
-                          <th className="px-3 py-2 font-medium">Phone</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {adminDirectoryUsers.map((u) => (
-                          <tr key={u.id} className="border-b border-slate-800/80 last:border-0">
-                            <td className="px-3 py-2 text-slate-200">{u.full_name}</td>
-                            <td className="px-3 py-2 font-mono text-xs break-all text-slate-300">{u.email}</td>
-                            <td className="px-3 py-2 text-slate-400">
-                              {u.team_number != null ? u.team_number : "—"}
-                            </td>
-                            <td className="px-3 py-2 text-slate-400 text-xs">
-                              {u.role_name}
-                              {u.team_position ? ` · ${u.team_position.replace(/_/g, " ")}` : ""}
-                            </td>
-                            <td className="px-3 py-2 text-slate-400 text-xs">{u.phone || "—"}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                <form onSubmit={createUserFromAdminUsers} className="rounded-md border border-slate-800 bg-slate-950/40 p-3 space-y-2">
+                  <p className="text-xs text-slate-400">Add and assign user</p>
+                  <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    <input
+                      className="w-full rounded-md bg-slate-800 px-3 py-2 text-sm"
+                      placeholder="Full name"
+                      value={adminCreateForm.fullName}
+                      onChange={(event) => setAdminCreateForm((prev) => ({ ...prev, fullName: event.target.value }))}
+                      required
+                    />
+                    <input
+                      className="w-full rounded-md bg-slate-800 px-3 py-2 text-sm"
+                      placeholder="Email"
+                      type="email"
+                      value={adminCreateForm.email}
+                      onChange={(event) => setAdminCreateForm((prev) => ({ ...prev, email: event.target.value }))}
+                      required
+                    />
+                    <input
+                      className="w-full rounded-md bg-slate-800 px-3 py-2 text-sm"
+                      placeholder="Temporary password (min 8 chars)"
+                      type="password"
+                      value={adminCreateForm.password}
+                      onChange={(event) => setAdminCreateForm((prev) => ({ ...prev, password: event.target.value }))}
+                      required
+                    />
+                    <input
+                      className="w-full rounded-md bg-slate-800 px-3 py-2 text-sm"
+                      placeholder="Phone (optional)"
+                      value={adminCreateForm.phone}
+                      onChange={(event) => setAdminCreateForm((prev) => ({ ...prev, phone: event.target.value }))}
+                    />
+                    <select
+                      className="w-full min-h-10 rounded-md bg-slate-800 px-3 py-2 text-sm"
+                      value={adminCreateForm.teamNumber}
+                      onChange={(event) =>
+                        setAdminCreateForm((prev) => ({ ...prev, teamNumber: Number(event.target.value) }))
+                      }
+                    >
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <option key={n} value={n}>
+                          Team {n}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      className="w-full min-h-10 rounded-md bg-slate-800 px-3 py-2 text-sm"
+                      value={adminCreateForm.rosterRole}
+                      onChange={(event) =>
+                        setAdminCreateForm((prev) => ({
+                          ...prev,
+                          rosterRole: event.target.value as "supervisor" | "operator" | "team_member",
+                        }))
+                      }
+                    >
+                      {isManager && <option value="supervisor">Supervisor</option>}
+                      <option value="operator">Operator</option>
+                      <option value="team_member">Team member</option>
+                    </select>
                   </div>
-                )}
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="rounded-md bg-blue-600 px-3 py-2 text-sm font-semibold hover:bg-blue-500 disabled:opacity-50"
+                  >
+                    Add user
+                  </button>
+                </form>
+                {(() => {
+                  const managers = adminDirectoryUsers.filter((u) => u.role_name === "admin" || u.role_name === "manager");
+                  const supervisors = adminDirectoryUsers.filter(
+                    (u) => u.role_name === "employee" && u.team_position === "supervisor",
+                  );
+                  const operators = adminDirectoryUsers.filter(
+                    (u) => u.role_name === "employee" && u.team_position === "operator",
+                  );
+                  const teamMembers = adminDirectoryUsers.filter(
+                    (u) =>
+                      u.role_name === "employee" &&
+                      (u.team_position === "member_1" || u.team_position === "member_2" || u.team_position == null),
+                  );
+                  const groups: { title: string; users: AuthUser[] }[] = [
+                    { title: "Managers", users: managers },
+                    { title: "Supervisors", users: supervisors },
+                    { title: "Operators", users: operators },
+                    { title: "Team members", users: teamMembers },
+                  ];
+                  return groups.map((group) => (
+                    <div key={group.title} className="rounded-md border border-slate-800">
+                      <div className="border-b border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
+                        {group.title} ({group.users.length})
+                      </div>
+                      {group.users.length === 0 ? (
+                        <p className="px-3 py-2 text-sm text-slate-500">None</p>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-sm text-left min-w-[46rem]">
+                            <thead>
+                              <tr className="border-b border-slate-800 bg-slate-950/30 text-slate-400 text-xs">
+                                <th className="px-3 py-2 font-medium">Name</th>
+                                <th className="px-3 py-2 font-medium">Email</th>
+                                <th className="px-3 py-2 font-medium">Team</th>
+                                <th className="px-3 py-2 font-medium">Seat</th>
+                                <th className="px-3 py-2 font-medium">Phone</th>
+                                <th className="px-3 py-2 font-medium">Assign</th>
+                                <th className="px-3 py-2 font-medium">Actions</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {group.users.map((u) => {
+                                const draft = assignDraftForUser(u);
+                                const editing = adminEditingUserId === u.id;
+                                return (
+                                  <tr key={u.id} className="border-b border-slate-800/80 last:border-0">
+                                    <td className="px-3 py-2 text-slate-200">
+                                      {editing ? (
+                                        <input
+                                          className="w-full rounded bg-slate-800 px-2 py-1 text-xs"
+                                          value={adminEditForm.fullName}
+                                          onChange={(event) =>
+                                            setAdminEditForm((prev) => ({ ...prev, fullName: event.target.value }))
+                                          }
+                                        />
+                                      ) : (
+                                        u.full_name
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-2 font-mono text-xs break-all text-slate-300">
+                                      {editing ? (
+                                        <input
+                                          className="w-full rounded bg-slate-800 px-2 py-1 text-xs"
+                                          type="email"
+                                          value={adminEditForm.email}
+                                          onChange={(event) =>
+                                            setAdminEditForm((prev) => ({ ...prev, email: event.target.value }))
+                                          }
+                                        />
+                                      ) : (
+                                        u.email
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-2 text-slate-400">{u.team_number ?? "—"}</td>
+                                    <td className="px-3 py-2 text-slate-400 text-xs">
+                                      {u.team_position ? u.team_position.replace(/_/g, " ") : "—"}
+                                    </td>
+                                    <td className="px-3 py-2 text-slate-400 text-xs">
+                                      {editing ? (
+                                        <input
+                                          className="w-full rounded bg-slate-800 px-2 py-1 text-xs"
+                                          value={adminEditForm.phone}
+                                          onChange={(event) =>
+                                            setAdminEditForm((prev) => ({ ...prev, phone: event.target.value }))
+                                          }
+                                        />
+                                      ) : (
+                                        (u.phone || "—")
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-2">
+                                      {isTeamEmployee(u) ? (
+                                        <div className="flex flex-wrap items-center gap-1">
+                                          <select
+                                            className="min-h-9 rounded bg-slate-800 px-2 py-1 text-xs"
+                                            value={draft.teamNumber}
+                                            onChange={(event) => {
+                                              const v = event.target.value as "" | "1" | "2" | "3" | "4" | "5";
+                                              updateAssignDraft(u.id, { teamNumber: v });
+                                            }}
+                                          >
+                                            <option value="">No team</option>
+                                            {[1, 2, 3, 4, 5].map((n) => (
+                                              <option key={n} value={String(n)}>
+                                                Team {n}
+                                              </option>
+                                            ))}
+                                          </select>
+                                          <select
+                                            className="min-h-9 rounded bg-slate-800 px-2 py-1 text-xs"
+                                            value={draft.teamPosition}
+                                            onChange={(event) =>
+                                              updateAssignDraft(u.id, {
+                                                teamPosition: event.target.value as "" | TeamPosition,
+                                              })
+                                            }
+                                          >
+                                            <option value="">No seat</option>
+                                            {isManager && <option value="supervisor">Supervisor</option>}
+                                            <option value="operator">Operator</option>
+                                            <option value="member_1">Member 1</option>
+                                            <option value="member_2">Member 2</option>
+                                          </select>
+                                          <button
+                                            type="button"
+                                            disabled={loading}
+                                            onClick={() => void saveAdminAssignment(u)}
+                                            className="rounded bg-indigo-700 px-2 py-1 text-xs hover:bg-indigo-600 disabled:opacity-50"
+                                          >
+                                            Save
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <span className="text-slate-600 text-xs">—</span>
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-2 text-right">
+                                      {editing ? (
+                                        <div className="flex items-center justify-end gap-1">
+                                          <button
+                                            type="button"
+                                            className="rounded bg-emerald-700 px-2 py-1 text-xs hover:bg-emerald-600 disabled:opacity-50"
+                                            disabled={loading}
+                                            onClick={() => void saveEditedUser(u)}
+                                          >
+                                            Save
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="rounded bg-slate-700 px-2 py-1 text-xs hover:bg-slate-600 disabled:opacity-50"
+                                            disabled={loading}
+                                            onClick={cancelEditUser}
+                                          >
+                                            Cancel
+                                          </button>
+                                        </div>
+                                      ) : canEditUser(u) || canDeleteUser(u) ? (
+                                        <div className="flex items-center justify-end gap-1">
+                                          {canEditUser(u) && (
+                                            <button
+                                              type="button"
+                                              className="rounded bg-amber-800/60 px-2 py-1 text-xs text-amber-100 hover:bg-amber-700/70 disabled:opacity-50"
+                                              disabled={loading}
+                                              onClick={() => startEditUser(u)}
+                                            >
+                                              Edit
+                                            </button>
+                                          )}
+                                          {canDeleteUser(u) && (
+                                            <button
+                                              type="button"
+                                              className="rounded bg-red-900/50 px-2 py-1 text-xs text-red-200 hover:bg-red-900/70 disabled:opacity-50"
+                                              disabled={loading}
+                                              onClick={() => void deleteUser(u)}
+                                            >
+                                              Delete
+                                            </button>
+                                          )}
+                                        </div>
+                                      ) : (
+                                        <span className="text-slate-600">—</span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  ));
+                })()}
               </div>
             )}
 
@@ -2522,7 +2935,7 @@ export default function Home() {
                       }))
                     }
                   >
-                    <option value="supervisor">Supervisor</option>
+                    {isManager && <option value="supervisor">Supervisor</option>}
                     <option value="operator">Operator</option>
                     <option value="team_member">Team member</option>
                   </select>

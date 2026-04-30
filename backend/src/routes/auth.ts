@@ -8,13 +8,6 @@ import { AuthUser } from "../types";
 
 const router = Router();
 
-const registerSchema = z.object({
-  fullName: z.string().min(2),
-  email: z.string().email(),
-  password: z.string().min(8),
-  role: z.enum(["manager", "employee"]).default("employee"),
-});
-
 const loginSchema = z.object({
   email: z.string().email(),
   password: z.string().min(8),
@@ -27,47 +20,9 @@ function signToken(user: AuthUser) {
 }
 
 router.post("/register", async (req, res, next) => {
-  try {
-    const parsed = registerSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({ message: "Invalid payload", errors: parsed.error.flatten() });
-    }
-
-    const { fullName, email, password, role } = parsed.data;
-
-    const existing = await query<{ id: string }>("SELECT id FROM users WHERE email = $1", [email]);
-    if (existing.rowCount) {
-      return res.status(409).json({ message: "Email already in use" });
-    }
-
-    const roleResult = await query<{ id: string }>("SELECT id FROM roles WHERE name = $1", [role]);
-    if (!roleResult.rowCount) {
-      return res.status(400).json({ message: "Invalid role" });
-    }
-
-    const passwordHash = await bcrypt.hash(password, 10);
-    const inserted = await query<{ id: string; full_name: string; email: string }>(
-      "INSERT INTO users (full_name, email, password_hash, role_id) VALUES ($1, $2, $3, $4) RETURNING id, full_name, email",
-      [fullName, email, passwordHash, roleResult.rows[0].id],
-    );
-
-    const authUser: AuthUser = {
-      ...inserted.rows[0],
-      role_name: role,
-      team_number: null,
-      team_position: null,
-      phone: null,
-    };
-
-    return res.status(201).json({
-      user: authUser,
-      token: signToken(authUser),
-      unread_holiday_outcome_count: 0,
-      unread_holiday_outcomes: [],
-    });
-  } catch (err) {
-    return next(err);
-  }
+  return res.status(403).json({
+    message: "Self-registration is disabled. Ask a manager or supervisor to create your account.",
+  });
 });
 
 router.post("/login", async (req, res, next) => {

@@ -8,7 +8,7 @@ type Props = Omit<ComponentProps<"input">, "type"> & { type: PickerType };
 
 /** Native date/time inputs: any click in the field opens the picker, not just the small icon. */
 export const PickerField = forwardRef<HTMLInputElement, Props>(function PickerField(
-  { onClick, type, className, ...rest },
+  { onClick, type, className, autoComplete, ...rest },
   ref,
 ) {
   const openIfSupported = (e: MouseEvent<HTMLInputElement>) => {
@@ -26,6 +26,7 @@ export const PickerField = forwardRef<HTMLInputElement, Props>(function PickerFi
     <input
       ref={ref}
       type={type}
+      autoComplete={autoComplete ?? "off"}
       className={["picker-field", className].filter(Boolean).join(" ")}
       onClick={(e) => {
         onClick?.(e);
